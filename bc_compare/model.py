@@ -1,8 +1,9 @@
 """Dataclasses shared by every stage of the comparison pipeline."""
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Literal
 
 from lxml import etree
 
@@ -70,3 +71,64 @@ class Document:
     parts: dict[str, bytes]  # every zip entry
     xml: dict[str, etree._Element]  # parsed XML parts by part name
     stories: dict[str, Story]
+
+
+# --- Comparison results -----------------------------------------------------
+
+@dataclass
+class Segment:
+    """A slice of one source run: original run for delete, modified otherwise."""
+    kind: Literal["equal", "insert", "delete"]
+    text: str
+    run: Run
+
+
+@dataclass
+class ParaOp:
+    op: Literal["equal", "insert", "delete", "modify",
+                "move_from", "move_to", "renumber"]
+    orig: Para | None
+    mod: Para | None
+    segments: list[Segment]
+    change_ids: list[int] = field(default_factory=list)
+    move_id: int | None = None
+    old_number: str | None = None
+    new_number: str | None = None
+
+
+@dataclass
+class RowOp:
+    op: Literal["equal", "insert", "delete", "modify"]
+    orig: Row | None
+    mod: Row | None
+    cells: list[list[ParaOp]]
+    change_ids: list[int] = field(default_factory=list)
+
+
+@dataclass
+class TableOp:
+    orig: Table | None
+    mod: Table | None
+    rows: list[RowOp]
+
+
+Op = ParaOp | TableOp
+
+
+@dataclass
+class Change:
+    id: int
+    kind: Literal["insert", "delete", "replace", "move", "renumber"]
+    story: str
+    location: str  # pt-BR, e.g. "Cl. 15.2", "Cabeçalho", "Nota de rodapé 1"
+    old_text: str
+    new_text: str
+    uid: str  # anchor uid of the ParaOp: mod.uid if present else orig.uid
+
+
+@dataclass
+class Comparison:
+    original: Document
+    modified: Document
+    stories: dict[str, list[Op]]
+    changes: list[Change]
