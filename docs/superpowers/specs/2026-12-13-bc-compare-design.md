@@ -39,14 +39,22 @@ serve para a equipe revisar antes de enviar.
 7. Tela inicial com duas áreas de arrastar-e-soltar (Original / Modificado),
    botão de inverter, botão Comparar, lista de comparações recentes (só nomes
    de arquivo).
+8. Comparar também **cabeçalhos, rodapés e notas de rodapé** (e notas de fim),
+   com as alterações marcadas no redline e listadas no painel (com indicação
+   de onde estão: "Cabeçalho", "Rodapé", "Nota 3"...).
+9. Aceitar **.doc** (Word antigo) e **.pdf** como entrada: o programa usa o
+   Word instalado na máquina, em segundo plano, para converter o arquivo em
+   .docx (numa pasta temporária local, apagada depois) e então compara
+   normalmente. Sem Word instalado, mostra mensagem clara pedindo .docx.
 
 ## Não-objetivos (v1)
 
-- Comparar cabeçalhos, rodapés, notas de rodapé, caixas de texto e campos.
-  (Eles são mantidos como estão no documento Modificado.)
-- Detectar alterações apenas de formatação (negrito, fonte etc.).
+- Comparar caixas de texto e códigos de campo (são mantidos como estão no
+  documento Modificado).
+- Detectar alterações apenas de formatação (negrito, fonte etc.) — descartado
+  explicitamente pelo usuário.
 - Aceitar/rejeitar alterações dentro do programa (isso é feito no Word).
-- Abrir .doc antigo, PDF ou outros formatos.
+- Abrir .doc/.pdf sem o Word instalado; outros formatos (.odt, .rtf...).
 - macOS/Linux como alvo de distribuição (o código pode rodar neles para
   desenvolvimento, mas o entregável é o .exe Windows).
 - Comparar mais de dois documentos ao mesmo tempo.
@@ -92,6 +100,11 @@ arrastar-e-soltar de arquivos. O usuário aceitou as três bibliotecas.
 - Layout e comportamento conforme os esboços (link acima).
 - Bibliotecas: lxml, pywebview, PyInstaller.
 - Função de adicionar comentários ao documento exportado.
+- Cabeçalhos, rodapés e notas de rodapé entram na v1.
+- Mudanças só de formatação: fora (descartado).
+- .doc e .pdf: convertidos pelo Word da própria máquina (caminho A), sem nova
+  biblioteca. Alternativa rejeitada: `pypdf` (só texto, sem resolver .doc,
+  mais uma dependência).
 
 ## Decisões minhas (podem ser revistas)
 
@@ -120,13 +133,16 @@ arrastar-e-soltar de arquivos. O usuário aceitou as três bibliotecas.
 ```
 bc_compare/
   docx_reader.py    # .docx -> modelo: parágrafos, runs (texto+formatação), tabelas,
-                    #   número calculado de cada parágrafo numerado (numbering.xml)
+                    #   número calculado de cada parágrafo numerado (numbering.xml);
+                    #   também header*.xml, footer*.xml, footnotes.xml, endnotes.xml
   numbering.py      # resolve numeração automática (decimal, letras, romanos, "%1.%2.")
   differ.py         # alinhamento de parágrafos + diff por palavra + detecção de movidos
                     #   -> lista de Alterações (tipo, local, trecho original/novo, ids)
   redline_writer.py # gera o .docx: Modificado + w:ins/w:del/w:moveFrom/w:moveTo
                     #   + comentários (comments.xml, commentRangeStart/End, rels, content types)
   render.py         # modelo + alterações -> HTML dos painéis (com ids para navegação)
+  convert.py        # .doc/.pdf -> .docx via Word (automação COM chamada por PowerShell,
+                    #   sem pywin32); só Windows; timeout e limpeza do temporário
   app.py            # pywebview: janela, API Python <-> JS, diálogos de arquivo
   ui/               # index.html, app.css, app.js (sem CDN; fontes do sistema ou empacotadas)
 tests/              # pytest; .docx de teste gerados em código
