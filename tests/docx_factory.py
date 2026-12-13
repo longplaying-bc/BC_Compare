@@ -54,17 +54,20 @@ def _part(root_tag: str, inner: str) -> bytes:
 
 
 def make_docx(path, body: list, *, headers=None, footers=None, footnotes=None,
-              numbering=None, styles=None) -> Path:
+              numbering=None, styles=None, endnotes=None,
+              note_types=None) -> Path:
     """Write a minimal valid .docx and return its path.
 
     headers/footers: lists of item lists (header1.xml, ...).
-    footnotes: {id: [items]}.
+    footnotes/endnotes: {id: [items]}; note_types: {id: w:type value}.
     numbering: inner XML of w:numbering (abstractNum/num elements).
     styles: extra w:style XML appended to the default styles.
     """
     path = Path(path)
     headers, footers = headers or [], footers or []
     footnotes = footnotes or {}
+    endnotes = endnotes or {}
+    note_types = note_types or {}
 
     overrides = [
         ("/word/document.xml", "document.main"),
@@ -87,13 +90,17 @@ def make_docx(path, body: list, *, headers=None, footers=None, footnotes=None,
             overrides.append((f"/word/{name}", kind))
             rels.append((f"rId{kind}{i}", kind, name))
             sect += (f'<w:{kind}Reference w:type="default" r:id="rId{kind}{i}"/>')
-    if footnotes:
+    for kind, notes in (("footnote", footnotes), ("endnote", endnotes)):
+        if not notes:
+            continue
         inner = "".join(
-            f'<w:footnote w:id="{fid}">' + "".join(_para(x) for x in items)
-            + "</w:footnote>" for fid, items in footnotes.items())
-        parts["word/footnotes.xml"] = _part("footnotes", inner)
-        overrides.append(("/word/footnotes.xml", "footnotes"))
-        rels.append(("rIdFootnotes", "footnotes", "footnotes.xml"))
+            f'<w:{kind} w:id="{nid}"'
+            + (f' w:type="{note_types[nid]}"' if nid in note_types else "")
+            + ">" + "".join(_para(x) for x in items) + f"</w:{kind}>"
+            for nid, items in notes.items())
+        parts[f"word/{kind}s.xml"] = _part(f"{kind}s", inner)
+        overrides.append((f"/word/{kind}s.xml", f"{kind}s"))
+        rels.append((f"rId{kind}s", f"{kind}s", f"{kind}s.xml"))
     if numbering is not None:
         parts["word/numbering.xml"] = _part("numbering", numbering)
         overrides.append(("/word/numbering.xml", "numbering"))
@@ -111,7 +118,7 @@ def make_docx(path, body: list, *, headers=None, footers=None, footnotes=None,
                "{}+xml")
     ct_map = {"document.main": "document.main", "styles": "styles",
               "settings": "settings", "header": "header", "footer": "footer",
-              "footnotes": "footnotes", "numbering": "numbering"}
+              "footnotes": "footnotes", "endnotes": "endnotes", "numbering": "numbering"}
     ct = (f'{_DECL}<Types xmlns="{NS["ct"]}">'
           '<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>'
           '<Default Extension="xml" ContentType="application/xml"/>'

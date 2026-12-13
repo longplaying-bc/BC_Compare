@@ -132,3 +132,17 @@ def test_level_ppr_returns_level_indent():
     assert ppr.find(qn("w:ind")).get(qn("w:left")) == "720"
     assert r.label(p) == "1."  # level_ppr did not advance the counter
     assert r.level_ppr(etree.fromstring(f'<w:p xmlns:w="{W}"/>')) is None
+
+
+def test_table_cell_paragraphs_numbered_in_document_order(tmp_path):
+    n = absnum(0, lvl(0)) + num(1, 0)
+    numbered = lambda t: {"runs": [(t, None)], "num": (1, 0)}
+    cell = ('<w:tbl><w:tr><w:tc><w:p><w:pPr><w:numPr><w:ilvl w:val="0"/>'
+            '<w:numId w:val="1"/></w:numPr></w:pPr><w:r><w:t>B</w:t></w:r></w:p>'
+            '</w:tc></w:tr></w:tbl>')
+    path = make_docx(tmp_path / "d.docx", [numbered("A"), cell, numbered("C")],
+                     numbering=n)
+    blocks = read_docx(path).stories["body"].blocks
+    assert blocks[0].number == "1."
+    assert blocks[1].rows[0].cells[0][0].number == "2."
+    assert blocks[2].number == "3."

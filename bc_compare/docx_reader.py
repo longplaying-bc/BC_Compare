@@ -6,8 +6,8 @@ from pathlib import Path
 from lxml import etree
 
 from .numbering import NumberingResolver
-from .model import Document, Para, Run, Story
-from .ooxml import load_package, qn
+from .model import Block, Document, Para, Row, Run, Story, Table
+from .ooxml import NS, load_package, qn
 
 OBJECT = "￼"
 
@@ -23,6 +23,9 @@ _TOKEN_TAGS = {qn(f"w:{t}"): OBJECT for t in (
 _TOKEN_TAGS[qn("w:tab")] = "\t"
 _TOKEN_TAGS[qn("w:br")] = "\n"
 _TOKEN_TAGS[qn("w:cr")] = "\n"
+_TOKEN_TAGS[qn("w:noBreakHyphen")] = "\u2011"
+_TOKEN_TAGS[qn("w:softHyphen")] = "\u00ad"
+_TOKEN_TAGS[qn("w:ptab")] = "\t"
 _ALT_CONTENT = "{http://schemas.openxmlformats.org/markup-compatibility/2006}AlternateContent"
 
 _PARSER = etree.XMLParser(resolve_entities=False, no_network=True)
@@ -62,17 +65,160 @@ def _read_para(p: etree._Element, uid: str) -> Para:
                 style=style.get(qn("w:val")) if style is not None else None)
 
 
-def _body_paragraphs(parent: etree._Element):
-    """Yield body-level w:p elements, flattening block-level content controls."""
+_BLOCK_WRAPPERS = (qn("w:sdt"), qn("w:sdtContent"), qn("w:customXml"))
+_REL_TYPE = "{%s}" % NS["r"]
+
+
+def _block_elements(parent: etree._Element):
+    """Yield block-level w:p / w:tbl children, flattening content controls."""
     for child in parent:
-        if child.tag == qn("w:p"):
+        if child.tag in (qn("w:p"), qn("w:tbl")):
             yield child
-        elif child.tag in (qn("w:sdt"), qn("w:sdtContent"), qn("w:customXml")):
-            yield from _body_paragraphs(child)
+        elif child.tag in _BLOCK_WRAPPERS:
+            yield from _block_elements(child)
+
+
+def _cell_paragraphs(parent: etree._Element):
+    """Yield every w:p in a cell; nested tables are flattened in order."""
+    for el in _block_elements(parent):
+        if el.tag == qn("w:p"):
+            yield el
+        else:
+            for tr in el.findall(qn("w:tr")):
+                for tc in tr.findall(qn("w:tc")):
+                    yield from _cell_paragraphs(tc)
+
+
+class _StoryReader:
+    """Reads the blocks of one story; numbers paragraphs if given a resolver."""
+
+    def __init__(self, key: str, resolver: NumberingResolver | None):
+        self.key = key
+        self.resolver = resolver
+        self.n_para = 0
+        self.n_table = 0
+
+    def _para(self, p: etree._Element, uid: str) -> Para:
+        para = _read_para(p, uid)
+        if self.resolver is not None:
+            para.number = self.resolver.label(p)
+        return para
+
+    def read(self, parent: etree._Element) -> list[Block]:
+        blocks: list[Block] = []
+        for el in _block_elements(parent):
+            if el.tag == qn("w:p"):
+                blocks.append(self._para(el, f"{self.key}:{self.n_para}"))
+                self.n_para += 1
+            else:
+                blocks.append(self._table(el))
+        return blocks
+
+    def _table(self, tbl: etree._Element) -> Table:
+        tuid = f"{self.key}:t{self.n_table}"
+        self.n_table += 1
+        rows = []
+        for ri, tr in enumerate(tbl.findall(qn("w:tr"))):
+            cells = []
+            for ci, tc in enumerate(tr.findall(qn("w:tc"))):
+                cells.append([
+                    self._para(p, f"{tuid}r{ri}c{ci}p{pi}")
+                    for pi, p in enumerate(_cell_paragraphs(tc))])
+            rows.append(Row(uid=f"{tuid}r{ri}", cells=cells, element=tr))
+        return Table(uid=tuid, rows=rows, element=tbl)
+
+
+def _resolve_rels(xml: dict[str, etree._Element]) -> dict[str, str]:
+    """Map relationship id -> zip part name for word/document.xml."""
+    rels = xml.get("word/_rels/document.xml.rels")
+    out: dict[str, str] = {}
+    if rels is None:
+        return out
+    for rel in rels:
+        target = rel.get("Target") or ""
+        if rel.get("TargetMode") == "External":
+            continue
+        out[rel.get("Id")] = (target.lstrip("/") if target.startswith("/")
+                              else "word/" + target)
+    return out
+
+
+def _in_deleted(el: etree._Element) -> bool:
+    return any(a.tag in (qn("w:del"), qn("w:moveFrom")) for a in el.iterancestors())
+
+
+def _section_properties(body: etree._Element) -> list[etree._Element]:
+    """w:sectPr elements in document order (paragraph-level, then final)."""
+    found = [e for e in body.iter(qn("w:sectPr")) if not _in_deleted(e)]
+    last = body.find(qn("w:sectPr"))
+    if last is not None and last in found:
+        found.remove(last)
+        found.append(last)
+    return found
+
+
+_TYPE_LABELS = {"default": "", "first": " (primeira página)",
+                "even": " (páginas pares)"}
+
+
+def _header_footer_stories(body, xml, rels) -> list[Story]:
+    stories: list[Story] = []
+    seen: set[tuple[str, str]] = set()
+    for si, sect in enumerate(_section_properties(body)):
+        for kind, tag, label in (("header", "w:headerReference", "Cabeçalho"),
+                                 ("footer", "w:footerReference", "Rodapé")):
+            for ref in sect.findall(qn(tag)):
+                part = rels.get(ref.get(_REL_TYPE + "id"))
+                typ = ref.get(qn("w:type"), "default")
+                if part not in xml or (part, typ) in seen:
+                    continue
+                seen.add((part, typ))
+                key = f"{kind}:{typ}:{si}"
+                suffix = _TYPE_LABELS.get(typ, f" ({typ})")
+                if si:
+                    suffix += f" (seção {si + 1})"
+                root = xml[part]
+                stories.append(Story(
+                    key=key, label=label + suffix, part_name=part,
+                    blocks=_StoryReader(key, None).read(root), element=root))
+    return stories
+
+
+def _note_stories(body, xml, rels, kind: str, label: str) -> list[Story]:
+    rel_suffix = f"/{kind}s"
+    part = next((rels[r.get("Id")] for r in xml["word/_rels/document.xml.rels"]
+                 if r.get("Type", "").endswith(rel_suffix)
+                 and r.get("Id") in rels), None) \
+        if "word/_rels/document.xml.rels" in xml else None
+    if part is None or part not in xml:
+        return []
+    notes = {n.get(qn("w:id")): n for n in xml[part].findall(qn(f"w:{kind}"))
+             if n.get(qn("w:type")) in (None, "normal")}
+    stories: list[Story] = []
+    seen: set[str] = set()
+    for ref in body.iter(qn(f"w:{kind}Reference")):
+        nid = ref.get(qn("w:id"))
+        if nid not in notes or nid in seen or _in_deleted(ref):
+            continue
+        seen.add(nid)
+        n = len(stories) + 1
+        key = f"{kind}:{n}"
+        stories.append(Story(
+            key=key, label=f"{label} {n}", part_name=part,
+            blocks=_StoryReader(key, None).read(notes[nid]),
+            element=notes[nid]))
+    return stories
+
+
+def story_note_id(story: Story) -> str | None:
+    """The original w:id of a footnote/endnote story, else None."""
+    if story.key.startswith(("footnote:", "endnote:")):
+        return story.element.get(qn("w:id"))
+    return None
 
 
 def read_docx(path: str | Path) -> Document:
-    """Read a .docx. This task reads body paragraphs only (no tables yet)."""
+    """Read a .docx into body, header/footer, footnote and endnote stories."""
     path = Path(path)
     parts = load_package(path)
     xml = {name: etree.fromstring(data, _PARSER) for name, data in parts.items()
@@ -81,11 +227,13 @@ def read_docx(path: str | Path) -> Document:
     body = root.find(qn("w:body"))
     resolver = NumberingResolver(xml.get("word/numbering.xml"),
                                  xml.get("word/styles.xml"))
-    blocks = []
-    for i, p in enumerate(_body_paragraphs(body)):
-        para = _read_para(p, f"body:{i}")
-        para.number = resolver.label(p)
-        blocks.append(para)
-    story = Story(key="body", label="Corpo", part_name="word/document.xml",
-                  blocks=blocks, element=body)
-    return Document(path=path, parts=parts, xml=xml, stories={"body": story})
+    rels = _resolve_rels(xml)
+    stories = {"body": Story(
+        key="body", label="Corpo", part_name="word/document.xml",
+        blocks=_StoryReader("body", resolver).read(body), element=body)}
+    extra = _header_footer_stories(body, xml, rels)
+    extra += _note_stories(body, xml, rels, "footnote", "Nota de rodapé")
+    extra += _note_stories(body, xml, rels, "endnote", "Nota de fim")
+    for st in extra:
+        stories[st.key] = st
+    return Document(path=path, parts=parts, xml=xml, stories=stories)
