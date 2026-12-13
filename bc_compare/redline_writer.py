@@ -2,9 +2,13 @@
 
 The redline is built on a copy of the modified document: unchanged content
 keeps its XML, changed paragraphs get ``w:ins``/``w:del`` runs and paragraph
-mark revisions, and paragraphs found only in the original are rebuilt with
-``w:delText``. Pre-existing revisions of the modified document are accepted
-first, so the output never nests our revisions inside older ones.
+mark revisions, and paragraphs, rows and tables found only in the original
+are rebuilt with ``w:delText``. Moves use ``w:moveFrom``/``w:moveTo`` inside
+named move ranges. Headers, footers and notes are written into the modified
+document's parts; notes found only in the original are re-added, deleted.
+By default automatic numbers become text ("15.2" + tab) so renumbering shows
+as tracked changes. Pre-existing revisions of every rewritten part are
+accepted first, so the output never nests our revisions inside older ones.
 """
 from __future__ import annotations
 
@@ -17,10 +21,14 @@ from pathlib import Path
 from lxml import etree
 
 from .docx_reader import _ALT_CONTENT, _TOKEN_TAGS, _WRAPPERS
-from .model import Comparison, Para, ParaOp, Segment, TableOp
-from .ooxml import NS, qn, save_package
+from .model import Comparison, Document, Para, ParaOp, RowOp, Segment, TableOp
+from .numbering import NumberingResolver
+from .ooxml import CONTENT_TYPES, NS, qn, save_package
 
 BODY_PART = "word/document.xml"
+BODY_RELS = "word/_rels/document.xml.rels"
+NUMBERING_PART = "word/numbering.xml"
+STYLES_PART = "word/styles.xml"
 
 _XML_SPACE = "{http://www.w3.org/XML/1998/namespace}space"
 _R_NS = "{%s}" % NS["r"]
@@ -47,10 +55,34 @@ _FLATTEN_DROP = {qn(f"w:{t}") for t in (
     "customXmlMoveFromRangeStart", "customXmlMoveFromRangeEnd",
     "customXmlMoveToRangeStart", "customXmlMoveToRangeEnd",
     "cellIns", "cellDel", "cellMerge")}
+# Every element carrying a revision id (counted when choosing new ids).
+_ID_TAGS = _REVISION_TAGS | _FLATTEN_DROP
 # Special tokens copied from the original that point at parts or ids of the
-# original package (notes, comments); they are left out of deleted text.
+# original package (notes, comments); they are left out of deleted text
+# unless remapped (note references, see ``ParagraphWriter.note_ids``).
 _ORIG_REF_TAGS = {qn(t) for t in ("w:footnoteReference",
                                   "w:endnoteReference", "w:commentReference")}
+_NOTE_REF_TAGS = {qn("w:footnoteReference"): "footnote",
+                  qn("w:endnoteReference"): "endnote"}
+_NOTE_KINDS = ("footnote", "endnote")
+
+# Wrapper of each segment kind: plain text, a deleted/moved-from paragraph,
+# and a moved-to paragraph (whose word edits are w:ins/w:del siblings of
+# its w:moveTo runs).
+PLAIN = {"equal": None, "insert": "w:ins", "delete": "w:del"}
+MOVE_FROM = {"equal": None, "insert": "w:ins", "delete": "w:moveFrom"}
+MOVE_TO = {"equal": "w:moveTo", "insert": "w:ins", "delete": "w:del"}
+
+# Schema order of the w:pPr children (CT_PPr).
+_PPR_ORDER = [qn(f"w:{t}") for t in (
+    "pStyle", "keepNext", "keepLines", "pageBreakBefore", "framePr",
+    "widowControl", "numPr", "suppressLineNumbers", "pBdr", "shd", "tabs",
+    "suppressAutoHyphens", "kinsoku", "wordWrap", "overflowPunct",
+    "topLinePunct", "autoSpaceDE", "autoSpaceDN", "bidi", "adjustRightInd",
+    "snapToGrid", "spacing", "ind", "contextualSpacing", "mirrorIndents",
+    "suppressOverlap", "jc", "textDirection", "textAlignment",
+    "textboxTightWrap", "outlineLvl", "divId", "cnfStyle", "rPr", "sectPr",
+    "pPrChange")]
 
 # --- Revision ids and attributes ----------------------------------------------
 
@@ -79,7 +111,7 @@ class Revisions:
 def _max_revision_id(roots: Iterable[etree._Element]) -> int:
     best = 0
     for root in roots:
-        for el in root.iter(*_REVISION_TAGS):
+        for el in root.iter(*_ID_TAGS):
             rid = el.get(qn("w:id"), "")
             if rid.isdigit():
                 best = max(best, int(rid))
@@ -227,20 +259,49 @@ def _references_original(el: etree._Element) -> bool:
 
 
 def _run(rpr: etree._Element | None, child: etree._Element,
-         deleted: bool) -> etree._Element | None:
+         deleted: bool, note_ids: dict[tuple[str, str], str] | None = None
+         ) -> etree._Element | None:
     """A new ``w:r`` with a copy of ``rpr`` and of one run child; in deleted
-    content w:t/w:instrText become w:delText/w:delInstrText."""
-    if deleted and _references_original(child):
+    content w:t/w:instrText become w:delText/w:delInstrText.
+
+    Deleted content comes from the original: a footnote/endnote reference
+    is pointed at the redline's note through ``note_ids`` ((kind, original
+    id) -> id), other references to the original package are left out.
+    """
+    new_id = None
+    if deleted and child.tag in _NOTE_REF_TAGS:
+        new_id = (note_ids or {}).get(
+            (_NOTE_REF_TAGS[child.tag], child.get(qn("w:id"))))
+        if new_id is None:
+            return None
+    elif deleted and _references_original(child):
         return None
     r = etree.Element(qn("w:r"))
     rpr = _clean_rpr(rpr)
     if rpr is not None:
         r.append(rpr)
     child = copy.deepcopy(child)
+    if new_id is not None:
+        child.set(qn("w:id"), new_id)
     if deleted and child.tag in _DELETED_TAGS:
         child.tag = _DELETED_TAGS[child.tag]
     r.append(child)
     return r
+
+
+def _text_runs(text: str, rpr: etree._Element | None, deleted: bool
+               ) -> list[etree._Element]:
+    """Runs for a short text (a number label); tabs become w:tab."""
+    out = []
+    for k, piece in enumerate(text.split("\t")):
+        if k:
+            out.append(_run(rpr, etree.Element(qn("w:tab")), deleted))
+        if piece:
+            t = etree.Element(qn("w:t"))
+            t.text = piece
+            t.set(_XML_SPACE, "preserve")
+            out.append(_run(rpr, t, deleted))
+    return out
 
 
 def _iter_runs(parent: etree._Element):
@@ -252,14 +313,127 @@ def _iter_runs(parent: etree._Element):
             yield from _iter_runs(child)
 
 
+class Numbering:
+    """Automatic numbering of both documents, for numbers written as text.
+
+    ``keep``: keep Word's automatic numbering (no number text). Either way
+    a paragraph copied from the original drops a ``w:numPr`` whose list does
+    not exist in the modified document's numbering part.
+    """
+
+    def __init__(self, orig: Document, mod: Document, keep: bool = False):
+        self.keep = keep
+        self.orig = NumberingResolver(orig.xml.get(NUMBERING_PART),
+                                      orig.xml.get(STYLES_PART))
+        self.mod = NumberingResolver(mod.xml.get(NUMBERING_PART),
+                                     mod.xml.get(STYLES_PART))
+        numbering = mod.xml.get(NUMBERING_PART)
+        self.mod_lists = set() if numbering is None else {
+            n.get(qn("w:numId")) for n in numbering.findall(qn("w:num"))}
+
+    def still_numbered(self, p: etree._Element) -> bool:
+        """Whether ``p`` gets a number in the redline (through its style
+        once its own w:numPr is gone)."""
+        return self.mod._resolve(p) is not None
+
+
+def _suffix(level_ppr: etree._Element | None) -> str:
+    """What follows the number (w:suff of the level): tab, space or nothing."""
+    lvl = level_ppr.getparent() if level_ppr is not None else None
+    suff = lvl.find(qn("w:suff")) if lvl is not None else None
+    val = "tab" if suff is None else suff.get(qn("w:val"), "tab")
+    return {"space": " ", "nothing": ""}.get(val, "\t")
+
+
+def _label_rpr(level_ppr: etree._Element | None, p: etree._Element
+               ) -> etree._Element | None:
+    """Run properties of a number label: the level's w:rPr, else the
+    paragraph mark's."""
+    lvl = level_ppr.getparent() if level_ppr is not None else None
+    rpr = lvl.find(qn("w:rPr")) if lvl is not None else None
+    if rpr is None:
+        rpr = p.find(f"{qn('w:pPr')}/{qn('w:rPr')}")
+    return rpr
+
+
+_FIRST_LINE = ("firstLine", "firstLineChars", "hanging", "hangingChars")
+_SIDES = (("left", "start", "leftChars", "startChars"),
+          ("right", "end", "rightChars", "endChars"))
+
+
+def _merged_ind(level_ind: etree._Element | None,
+                own: etree._Element | None) -> etree._Element | None:
+    """The level's w:ind overridden by the paragraph's own attributes."""
+    if level_ind is None:
+        return None
+    ind = copy.deepcopy(level_ind)
+    if own is None:
+        return ind
+    names = {etree.QName(k).localname for k in own.attrib}
+    for group in (_FIRST_LINE,) + _SIDES:
+        if names & set(group):
+            for name in group:
+                ind.attrib.pop(qn(f"w:{name}"), None)
+    for k, v in own.attrib.items():
+        ind.set(k, v)
+    return ind
+
+
+def _ensure_ppr(p: etree._Element) -> etree._Element:
+    ppr = p.find(qn("w:pPr"))
+    if ppr is None:
+        ppr = etree.Element(qn("w:pPr"))
+        p.insert(0, ppr)
+    return ppr
+
+
+def _put_ppr(ppr: etree._Element, el: etree._Element) -> None:
+    """Put ``el`` into ``ppr`` in schema order, replacing one of its tag."""
+    old = ppr.find(el.tag)
+    if old is not None:
+        old.addprevious(el)
+        ppr.remove(old)
+        return
+    rank = _PPR_ORDER.index(el.tag)
+    after = next((c for c in ppr if c.tag in _PPR_ORDER
+                  and _PPR_ORDER.index(c.tag) > rank), None)
+    if after is not None:
+        after.addprevious(el)
+    else:
+        ppr.append(el)
+
+
+def _replace_numpr(p: etree._Element, level_ppr: etree._Element | None,
+                   switch_off: bool) -> None:
+    """Remove the w:numPr of ``p`` and give it the level's indent (its own
+    w:ind wins); ``switch_off`` writes numId 0 to stop style numbering."""
+    ppr = _ensure_ppr(p)
+    numpr = ppr.find(qn("w:numPr"))
+    if numpr is not None:
+        ppr.remove(numpr)
+    level_ind = level_ppr.find(qn("w:ind")) if level_ppr is not None else None
+    ind = _merged_ind(level_ind, ppr.find(qn("w:ind")))
+    if ind is not None:
+        _put_ppr(ppr, ind)
+    if switch_off:
+        numpr = etree.Element(qn("w:numPr"))
+        etree.SubElement(numpr, qn("w:numId")).set(qn("w:val"), "0")
+        _put_ppr(ppr, numpr)
+
+
 class ParagraphWriter:
     """Writes the tracked changes of single paragraphs (any story).
 
-    ``rev`` is the package-wide revision factory.
+    ``rev`` is the package-wide revision factory. ``numbering`` (optional)
+    writes automatic numbers as text; ``note_ids`` maps (note kind, original
+    note id) to the note id in the redline, for references in deleted text.
     """
 
-    def __init__(self, rev: Revisions):
+    def __init__(self, rev: Revisions, numbering: Numbering | None = None,
+                 note_ids: dict[tuple[str, str], str] | None = None):
         self.rev = rev
+        self.numbering = numbering
+        self.note_ids = note_ids if note_ids is not None else {}
 
     # -- runs --
 
@@ -270,23 +444,26 @@ class ParagraphWriter:
         deleted = seg.kind == "delete"
         out: list[etree._Element | None] = []
         if src is not None and first:
-            out += [_run(r.find(qn("w:rPr")), c, deleted) for r, c in src.before]
+            out += [_run(r.find(qn("w:rPr")), c, deleted, self.note_ids)
+                    for r, c in src.before]
         if seg.run.special is None:
             t = etree.Element(qn("w:t"))
             t.text = seg.text
             t.set(_XML_SPACE, "preserve")
             out.append(_run(seg.run.rpr, t, deleted))
         elif src is not None:
-            out.append(_run(seg.run.rpr, src.kids[0], deleted))
+            out.append(_run(seg.run.rpr, src.kids[0], deleted, self.note_ids))
         if src is not None and last:
-            out += [_run(r.find(qn("w:rPr")), c, deleted) for r, c in src.after]
+            out += [_run(r.find(qn("w:rPr")), c, deleted, self.note_ids)
+                    for r, c in src.after]
         return [r for r in out if r is not None]
 
     def write_runs(self, p: etree._Element, segments: Sequence[Segment],
-                   mod: RunIndex | None, orig: RunIndex | None) -> None:
+                   mod: RunIndex | None, orig: RunIndex | None,
+                   tags: dict[str, str | None] = PLAIN) -> None:
         """Replace the runs of ``p`` (a paragraph of the redline) that hold
-        the modified text with the segments, wrapping deleted/inserted ones
-        in w:del/w:ins.
+        the modified text with the segments, each wrapped as ``tags`` says
+        for its kind (by default deleted/inserted ones in w:del/w:ins).
 
         Equal/insert segments are placed where their source ``w:r`` sits in
         ``p`` (so hyperlinks, fields and content controls keep them); deleted
@@ -324,7 +501,7 @@ class ParagraphWriter:
                 after = None if before is not None else (
                     p[-1] if len(p) else None)
             prev = before.getprevious() if before is not None else after
-            wrapper_tag = {"insert": "w:ins", "delete": "w:del"}.get(seg.kind)
+            wrapper_tag = tags[seg.kind]
             if wrapper_tag and any(prev is w for w in own) \
                     and prev.tag == qn(wrapper_tag):
                 prev.extend(runs)  # extend the neighbouring revision
@@ -375,19 +552,98 @@ class ParagraphWriter:
         """Add a paragraph mark revision (``w:pPr/w:rPr/{tag}``)."""
         return add_mark(p, self.rev.element(tag))
 
+    # -- numbers as text --
+
+    def number_text(self, p: etree._Element, old: Para | None,
+                    new: Para | None, tags: dict[str, str | None]) -> None:
+        """Write the automatic number of ``p`` as text at its start.
+
+        ``old``/``new`` are the original/modified paragraphs shown by ``p``
+        (``new`` is None for a paragraph only in the original, whose
+        properties ``p`` carries). The same label is plain text (``tags``
+        "equal"); a changed label is the old one deleted and the new one
+        inserted. A numbered paragraph loses its w:numPr and gets the level's
+        indent. With automatic numbering kept, only a w:numPr copied from
+        the original whose list the modified document lacks is removed.
+        """
+        nb = self.numbering
+        if nb is None:
+            return
+        side, res = (new, nb.mod) if new is not None else (old, nb.orig)
+        level = res.level_ppr(side.element)
+        lo = None if nb.keep or old is None else old.number or None
+        ln = None if nb.keep or new is None else new.number or None
+        if (ln if new is not None else lo):
+            _replace_numpr(p, level, switch_off=False)
+            if nb.still_numbered(p):  # numbered through its style
+                _replace_numpr(p, level, switch_off=True)
+        elif new is None:
+            numpr = p.find(f"{qn('w:pPr')}/{qn('w:numPr')}")
+            list_id = None if numpr is None else numpr.find(qn("w:numId"))
+            list_id = None if list_id is None else list_id.get(qn("w:val"))
+            if list_id not in (None, "0") and list_id not in nb.mod_lists:
+                _replace_numpr(p, level, switch_off=False)
+        if not lo and not ln:
+            return
+        level_o = nb.orig.level_ppr(old.element) if lo else None
+        level_n = nb.mod.level_ppr(new.element) if ln else None
+        items: list[tuple[str, str, etree._Element | None]] = []
+        if lo == ln:
+            items.append(("equal", ln + _suffix(level_n),
+                          _label_rpr(level_n, p)))
+        else:
+            if lo:
+                items.append(("delete", lo + ("" if ln else _suffix(level_o)),
+                              _label_rpr(level_o, p)))
+            if ln:
+                items.append(("insert", ln + ("" if lo else _suffix(level_n)),
+                              _label_rpr(level_n, p)))
+            if lo and ln and _suffix(level_n):
+                # The separator is shared: it stays as plain text.
+                items.append(("equal", _suffix(level_n),
+                              _label_rpr(level_n, p)))
+        at = 1 if len(p) and p[0].tag == qn("w:pPr") else 0
+        for kind, text, rpr in items:
+            runs = _text_runs(text, rpr, deleted=tags[kind] in (
+                "w:del", "w:moveFrom"))
+            if tags[kind] is None:
+                placed = runs
+            else:
+                wrapper = self.rev.element(tags[kind])
+                wrapper.extend(runs)
+                placed = [wrapper]
+            for el in placed:
+                p.insert(at, el)
+                at += 1
+
+    # -- moves --
+
+    def move_range(self, p: etree._Element, side: str, move_id: int) -> None:
+        """Put ``p``'s content in a move range ("From" or "To") named
+        ``move{move_id}``: the start after w:pPr, the end at the end."""
+        start = self.rev.element(f"w:move{side}RangeStart")
+        start.set(qn("w:name"), f"move{move_id}")
+        end = etree.Element(qn(f"w:move{side}RangeEnd"))
+        end.set(qn("w:id"), start.get(qn("w:id")))
+        p.insert(1 if len(p) and p[0].tag == qn("w:pPr") else 0, start)
+        p.append(end)
+
     # -- whole paragraphs --
 
     def deleted_paragraph(self, para: Para, segments: Sequence[Segment],
-                          tag: str = "w:del") -> etree._Element:
-        """A new paragraph holding the original ``para`` as deleted text."""
+                          tags: dict[str, str | None] = PLAIN
+                          ) -> etree._Element:
+        """A new paragraph holding the original ``para`` as deleted text
+        (``tags["delete"]``: w:del, or w:moveFrom), number included."""
         p = etree.Element(qn("w:p"))
         ppr = _plain_ppr(para.element)
         if ppr is not None:
             p.append(ppr)
         segs = [s if s.kind == "delete" else Segment("delete", s.text, s.run)
                 for s in segments]
-        self.write_runs(p, segs, None, index_runs(para))
-        self.mark(p, tag)
+        self.write_runs(p, segs, None, index_runs(para), tags)
+        self.number_text(p, para, None, tags)
+        self.mark(p, tags["delete"])
         return p
 
     def write_op(self, op: ParaOp, p: etree._Element | None,
@@ -396,19 +652,28 @@ class ParagraphWriter:
 
         ``p`` is the modified paragraph's element in the redline and ``mod``
         its run index (None for ops without a modified side). Returns the new
-        element for ops that add a paragraph (delete), else None.
+        element for ops that add a paragraph (delete, move_from), else None.
         """
         kind = op.op
         if kind in ("delete", "move_from"):
-            return self.deleted_paragraph(op.orig, op.segments)
-        if kind in ("insert", "move_to"):
+            tags = MOVE_FROM if kind == "move_from" else PLAIN
+            new = self.deleted_paragraph(op.orig, op.segments, tags)
+            if kind == "move_from":
+                self.move_range(new, "From", op.move_id)
+            return new
+        if kind == "insert":
             self.wrap_runs(p, "w:ins")
+            self.number_text(p, None, op.mod, PLAIN)
             self.mark(p, "w:ins")
             return None
-        if all(s.kind == "equal" for s in op.segments):
-            return None  # equal, or renumber without text change
-        orig = index_runs(op.orig) if op.orig is not None else None
-        self.write_runs(p, op.segments, mod, orig)
+        tags = MOVE_TO if kind == "move_to" else PLAIN
+        if kind == "move_to" or any(s.kind != "equal" for s in op.segments):
+            orig = index_runs(op.orig) if op.orig is not None else None
+            self.write_runs(p, op.segments, mod, orig, tags)
+        self.number_text(p, op.orig, op.mod, tags)
+        if kind == "move_to":
+            self.mark(p, "w:moveTo")
+            self.move_range(p, "To", op.move_id)
         return None
 
 
@@ -538,13 +803,34 @@ def _element_map(src: etree._Element, dst: etree._Element
     return dict(zip(src.iter(), dst.iter()))
 
 
+def _place(new: etree._Element, cursor: etree._Element | None,
+           following: Sequence[etree._Element | None],
+           container: etree._Element) -> None:
+    """Insert a block only in the original: after ``cursor`` (the previous
+    written block), else before the next modified block, else before the
+    container's final w:sectPr, else at its end."""
+    if cursor is not None:
+        cursor.addnext(new)
+        return
+    nxt = next((e for e in following if e is not None), None)
+    if nxt is not None:
+        nxt.addprevious(new)
+        return
+    sect = container.find(qn("w:sectPr"))
+    if sect is not None:
+        sect.addprevious(new)
+    else:
+        container.append(new)
+
+
 def write_story(ops: Sequence, container: etree._Element,
                 emap: dict[etree._Element, etree._Element],
                 writer: ParagraphWriter) -> None:
-    """Write the ops of one story into ``container`` (its copied root).
+    """Write the ops of one story into ``container`` (its copied root, or a
+    table cell).
 
-    Paragraphs of the modified side are changed in place; paragraphs only in
-    the original are inserted after the previous written block.
+    Blocks of the modified side are changed in place; paragraphs and tables
+    only in the original are inserted after the previous written block.
     """
     placed = [emap[op.mod.element] if op.mod is not None else None
               for op in ops]
@@ -552,30 +838,208 @@ def write_story(ops: Sequence, container: etree._Element,
     for k, op in enumerate(ops):
         here = placed[k]
         if isinstance(op, TableOp):
-            # Table markup is written by the table writer (Task 7).
-            if here is not None:
-                cursor = here
-            continue
-        mod = index_runs(op.mod, emap) if op.mod is not None else None
-        new = writer.write_op(op, here, mod)
+            new = write_table(op, emap, writer)
+        else:
+            mod = index_runs(op.mod, emap) if op.mod is not None else None
+            new = writer.write_op(op, here, mod)
         if here is not None:
             cursor = here
             continue
         if new is None:
             continue
-        if cursor is not None:
-            cursor.addnext(new)
-        else:
-            nxt = next((e for e in placed[k + 1:] if e is not None), None)
-            if nxt is not None:
-                nxt.addprevious(new)
-            else:
-                sect = container.find(qn("w:sectPr"))
-                if sect is not None:
-                    sect.addprevious(new)
-                else:
-                    container.append(new)
+        _place(new, cursor, placed[k + 1:], container)
         cursor = new
+
+
+# --- Tables -----------------------------------------------------------------------
+
+def _row_mark(tr: etree._Element, rev: etree._Element) -> None:
+    """Mark a whole row as inserted/deleted (``w:trPr/w:ins|w:del``)."""
+    trpr = tr.find(qn("w:trPr"))
+    if trpr is None:
+        trpr = etree.Element(qn("w:trPr"))
+        ex = tr.find(qn("w:tblPrEx"))
+        tr.insert(tr.index(ex) + 1 if ex is not None else 0, trpr)
+    trpr.append(rev)  # after the row properties (no trPrChange is left)
+
+
+def _deleted_row(row: RowOp, writer: ParagraphWriter) -> etree._Element:
+    """A copy of an original row with every cell's paragraphs deleted.
+
+    Cell content is rebuilt from the paragraph ops (nested tables become
+    their paragraphs), so nothing of the original package is referenced.
+    """
+    tr = copy.deepcopy(row.orig.element)
+    flatten_revisions(tr)
+    for tc, ops in zip(tr.findall(qn("w:tc")), row.cells):
+        for child in list(tc):
+            if child.tag != qn("w:tcPr"):
+                tc.remove(child)
+        for op in ops:
+            tc.append(writer.write_op(op, None, None))
+        if not ops:
+            tc.append(etree.Element(qn("w:p")))
+    _row_mark(tr, writer.rev.element("w:del"))
+    return tr
+
+
+def write_table(op: TableOp, emap: dict[etree._Element, etree._Element],
+                writer: ParagraphWriter) -> etree._Element | None:
+    """Write a table's row ops. A table of the modified side is changed in
+    place (returns None); a table only in the original is rebuilt with all
+    rows deleted and returned for placing."""
+    if op.mod is not None:
+        tbl, new = emap[op.mod.element], None
+    else:
+        tbl = new = copy.deepcopy(op.orig.element)
+        flatten_revisions(tbl)
+        for tr in tbl.findall(qn("w:tr")):
+            tbl.remove(tr)
+    rows = [emap[r.mod.element] if r.mod is not None else None
+            for r in op.rows]
+    cursor: etree._Element | None = None
+    for k, row in enumerate(op.rows):
+        tr = rows[k]
+        if tr is None:
+            tr = _deleted_row(row, writer)
+            _place(tr, cursor, rows[k + 1:], tbl)
+        else:
+            cells = [emap[tc] for tc in row.mod.element.findall(qn("w:tc"))]
+            for tc, ops in zip(cells, row.cells):
+                write_story(ops, tc, emap, writer)
+            if row.op == "insert":
+                _row_mark(tr, writer.rev.element("w:ins"))
+        cursor = tr
+    return new
+
+
+# --- Notes ------------------------------------------------------------------------
+
+_REL_NS = NS["rel"]
+_CT_NS = NS["ct"]
+_NOTE_CT = ("application/vnd.openxmlformats-officedocument."
+            "wordprocessingml.{}s+xml")
+
+
+def _notes_part_name(rels: etree._Element | None, kind: str) -> str | None:
+    """The part name of the footnotes/endnotes part in the body's rels."""
+    if rels is None:
+        return None
+    for rel in rels:
+        if (rel.get("Type", "").endswith(f"/{kind}s")
+                and rel.get("TargetMode") != "External"):
+            target = rel.get("Target", "")
+            return target.lstrip("/") if target.startswith("/") \
+                else "word/" + target
+    return None
+
+
+def _first_orig_para(ops: Sequence) -> Para | None:
+    for op in ops:
+        if isinstance(op, TableOp):
+            for row in op.rows:
+                for cell in row.cells:
+                    found = _first_orig_para(cell)
+                    if found is not None:
+                        return found
+        elif op.orig is not None:
+            return op.orig
+    return None
+
+
+class _Package:
+    """The redline's XML parts: copies of the modified document's parts,
+    created on first use; revisions in story parts are accepted."""
+
+    def __init__(self, mod: Document):
+        self.mod = mod
+        self.roots: dict[str, etree._Element] = {}
+        self.emap: dict[etree._Element, etree._Element] = {}
+
+    def story_part(self, name: str) -> etree._Element:
+        if name not in self.roots:
+            src = self.mod.xml[name]
+            self.roots[name] = root = copy.deepcopy(src)
+            self.emap.update(_element_map(src, root))
+            flatten_revisions(root)
+        return self.roots[name]
+
+    def plain_part(self, name: str) -> etree._Element | None:
+        """A copy (made once) of a part that is changed but not flattened."""
+        if name not in self.roots and name in self.mod.xml:
+            self.roots[name] = copy.deepcopy(self.mod.xml[name])
+        return self.roots.get(name)
+
+    def notes_root(self, kind: str) -> etree._Element | None:
+        """The footnotes/endnotes part of the redline, created (with its
+        relationship and content type) when the modified document has
+        none."""
+        rels = self.plain_part(BODY_RELS)
+        name = _notes_part_name(rels, kind)
+        if name is not None and name in self.mod.xml:
+            return self.story_part(name)
+        types = self.plain_part(CONTENT_TYPES)
+        if rels is None or types is None:
+            return None
+        name = f"word/{kind}s.xml"
+        if name in self.mod.parts:
+            return None  # an unrelated part already uses the name
+        root = etree.Element(qn(f"w:{kind}s"),
+                             nsmap={"w": NS["w"], "r": NS["r"]})
+        for nid, typ in (("-1", "separator"), ("0", "continuationSeparator")):
+            note = etree.SubElement(root, qn(f"w:{kind}"))
+            note.set(qn("w:type"), typ)
+            note.set(qn("w:id"), nid)
+            r = etree.SubElement(etree.SubElement(note, qn("w:p")), qn("w:r"))
+            etree.SubElement(r, qn(f"w:{typ}"))
+        self.roots[name] = root
+        ids = {rel.get("Id") for rel in rels}
+        rid = next(f"rIdBC{k}" for k in range(1, len(ids) + 2)
+                   if f"rIdBC{k}" not in ids)
+        rel = etree.SubElement(rels, f"{{{_REL_NS}}}Relationship")
+        rel.set("Id", rid)
+        rel.set("Type", f"{NS['r']}/{kind}s")
+        rel.set("Target", f"{kind}s.xml")
+        override = etree.SubElement(types, f"{{{_CT_NS}}}Override")
+        override.set("PartName", f"/{name}")
+        override.set("ContentType", _NOTE_CT.format(kind))
+        return root
+
+
+def _plan_notes(cmp: Comparison, pkg: _Package
+                ) -> tuple[dict[tuple[str, str], str], dict[str, etree._Element]]:
+    """Note ids for references in deleted text, and the re-added notes.
+
+    A note kept in the modified document ("footnote:N") maps its original
+    id to its modified id. A note only in the original ("footnote:del:N")
+    is re-added to the redline's notes part as a new, empty note with a
+    fresh id; its content is written as deleted text by its story ops.
+    """
+    ids: dict[tuple[str, str], str] = {}
+    new_notes: dict[str, etree._Element] = {}
+    for key, ops in cmp.stories.items():
+        kind, _, rest = key.partition(":")
+        if kind not in _NOTE_KINDS:
+            continue
+        if key in cmp.modified.stories:
+            para = _first_orig_para(ops)
+            orig_note = None if para is None else next(
+                (a for a in para.element.iterancestors(qn(f"w:{kind}"))), None)
+            if orig_note is not None:
+                ids[(kind, orig_note.get(qn("w:id")))] = \
+                    cmp.modified.stories[key].element.get(qn("w:id"))
+        elif rest.startswith("del:"):
+            src = cmp.original.stories.get(f"{kind}:{rest[4:]}")
+            root = pkg.notes_root(kind) if src is not None else None
+            if root is None:
+                continue
+            used = [int(n.get(qn("w:id"))) for n in root
+                    if n.get(qn("w:id"), "").lstrip("-").isdigit()]
+            note = etree.SubElement(root, qn(f"w:{kind}"))
+            note.set(qn("w:id"), str(max(used + [0]) + 1))
+            ids[(kind, src.element.get(qn("w:id")))] = note.get(qn("w:id"))
+            new_notes[key] = note
+    return ids, new_notes
 
 
 # --- Entry point ----------------------------------------------------------------
@@ -586,29 +1050,46 @@ def write_redline(cmp: Comparison, out_path: str | Path, *,
                   comments: Sequence = ()) -> Path:
     """Write the redline .docx and return its path.
 
-    ``keep_auto_numbering`` and ``comments`` are accepted for the numbering
-    and comment writers; they have no effect yet.
+    Every story is written into the modified document's part for it: the
+    body, headers/footers (one found only in the original has no part to go
+    to and is left out) and notes (a note only in the original is re-added,
+    deleted). ``keep_auto_numbering`` keeps Word's automatic numbering
+    instead of writing numbers as text. ``comments`` is accepted for the
+    comment writer; it has no effect yet.
     """
     out_path = Path(out_path)
     mod = cmp.modified
     parts = dict(mod.parts)
 
-    src_root = mod.xml[BODY_PART]
-    root = copy.deepcopy(src_root)
-    emap = _element_map(src_root, root)
-    flatten_revisions(root)
+    pkg = _Package(mod)
+    pkg.story_part(BODY_PART)
+    targets: dict[str, etree._Element] = {}
+    for key in cmp.stories:
+        story = mod.stories.get(key)
+        if story is not None:
+            pkg.story_part(story.part_name)
+            el = pkg.emap[story.element]
+            if all(el is not t for t in targets.values()):
+                targets[key] = el  # (a part shared by two keys: once)
+    note_ids, new_notes = _plan_notes(cmp, pkg)
+    targets.update(new_notes)
 
-    others = [el for name, el in mod.xml.items() if name != BODY_PART]
+    others = [el for name, el in mod.xml.items() if name not in pkg.roots]
     rev = Revisions(author, date or datetime.now(),
                     start=_max_revision_id(others) + 1)
-    writer = ParagraphWriter(rev)
-    body = emap[mod.stories["body"].element]
-    write_story(cmp.stories.get("body", []), body, emap, writer)
-    for container in {id(p.getparent()): p.getparent()
-                      for p in body.iter(qn("w:p")) if _marks(p)}.values():
-        fix_final_marks(container)
+    writer = ParagraphWriter(
+        rev, Numbering(cmp.original, mod, keep_auto_numbering), note_ids)
+    for key, ops in cmp.stories.items():
+        if key in targets:
+            write_story(ops, targets[key], pkg.emap, writer)
+    for root in pkg.roots.values():
+        for container in {id(p.getparent()): p.getparent()
+                          for p in root.iter(qn("w:p")) if _marks(p)
+                          }.values():
+            fix_final_marks(container)
 
-    parts[BODY_PART] = etree.tostring(root, xml_declaration=True,
-                                      encoding="UTF-8", standalone=True)
+    for name, root in pkg.roots.items():
+        parts[name] = etree.tostring(root, xml_declaration=True,
+                                     encoding="UTF-8", standalone=True)
     save_package(parts, out_path)
     return out_path

@@ -53,6 +53,26 @@ def _mark(p: etree._Element, tags: tuple[str, ...]) -> bool:
     return rpr is not None and any(rpr.find(qn(t)) is not None for t in tags)
 
 
+def _drop_move_ranges(root: etree._Element, kind: str) -> None:
+    """Remove the word edits (w:ins/w:del) inside the move ranges of one
+    side: rejecting (or accepting) a move takes back the whole moved range,
+    edits made to the moved text included."""
+    start, end = qn(kind + "RangeStart"), qn(kind + "RangeEnd")
+    open_ids: set[str] = set()
+    doomed = []
+    for el in root.iter():
+        if el.tag == start:
+            open_ids.add(el.get(qn("w:id")))
+        elif el.tag == end:
+            open_ids.discard(el.get(qn("w:id")))
+        elif (open_ids and el.tag in (qn("w:ins"), qn("w:del"))
+              and el.getparent().tag not in _MARK_PARENTS):
+            doomed.append(el)
+    for el in doomed:
+        if el.getparent() is not None:
+            el.getparent().remove(el)
+
+
 def _resolve(root: etree._Element, keep: tuple[str, str],
              drop: tuple[str, str]) -> etree._Element:
     """Apply one side of every revision to a copy of ``root``.
@@ -63,6 +83,9 @@ def _resolve(root: etree._Element, keep: tuple[str, str],
     a table row marked with a ``drop`` kind is removed.
     """
     root = copy.deepcopy(root)
+    for kind in drop:
+        if kind in ("w:moveTo", "w:moveFrom"):
+            _drop_move_ranges(root, kind)
     for tr in list(root.iter(qn("w:tr"))):
         trpr = tr.find(qn("w:trPr"))
         if trpr is not None and any(trpr.find(qn(t)) is not None for t in drop):
@@ -131,6 +154,64 @@ def rejected_text(path) -> list[str]:
                                 ("w:ins", "w:moveTo")))
 
 
+ACCEPT = (("w:ins", "w:moveTo"), ("w:del", "w:moveFrom"))
+REJECT = (("w:del", "w:moveFrom"), ("w:ins", "w:moveTo"))
+
+
+def _body_paras(blocks) -> list:
+    out = []
+    for b in blocks:
+        if hasattr(b, "rows"):
+            out += [p for r in b.rows for cell in r.cells for p in cell]
+        else:
+            out.append(b)
+    return out
+
+
+def numbered_text(path) -> list[str]:
+    """Body paragraph texts as Word shows them: automatic numbers rendered
+    as "label<tab>" (for input documents, which have no revisions)."""
+    labels = [p.number for p in
+              _body_paras(read_docx(path).stories["body"].blocks)]
+    texts = accepted_text(path)
+    assert len(labels) == len(texts)
+    return [f"{n}\t{t}" if n else t for n, t in zip(labels, texts)]
+
+
+def _parts(path) -> list[str]:
+    with zipfile.ZipFile(path) as z:
+        return z.namelist()
+
+
+def notes_view(path, side=ACCEPT) -> list[tuple[str, list[str]]]:
+    """(kind, paragraph texts) of the note behind every footnote/endnote
+    reference left in the body after Accept/Reject All, in body order."""
+    body = _resolve(read_back(path), *side)
+    roots = {}
+    for kind in ("footnote", "endnote"):
+        name = f"word/{kind}s.xml"
+        if name in _parts(path):
+            roots[kind] = _resolve(read_back(path, name), *side)
+    out = []
+    for ref in body.iter(qn("w:footnoteReference"), qn("w:endnoteReference")):
+        kind = etree.QName(ref).localname[:-len("Reference")]
+        note = next(n for n in roots[kind].findall(qn(f"w:{kind}"))
+                    if n.get(qn("w:id")) == ref.get(qn("w:id")))
+        out.append((kind, [_para_text(p) for p in note.iter(qn("w:p"))]))
+    return out
+
+
+def part_text(path, part, side=ACCEPT) -> list[str]:
+    """Paragraph texts of one part (header, footer...) after Accept/Reject."""
+    return [_para_text(p) for p in
+            _resolve(read_back(path, part), *side).iter(qn("w:p"))]
+
+
+def headers_view(path, side=ACCEPT) -> dict[str, list[str]]:
+    return {n: part_text(path, n, side) for n in _parts(path)
+            if re.fullmatch(r"word/(header|footer)\d+\.xml", n)}
+
+
 # --- Fixtures ----------------------------------------------------------------
 
 A = "Cláusula primeira: o objeto do contrato é a prestação de serviços."
@@ -186,6 +267,72 @@ BOLD_M = {"runs": [("O valor é ", None), ("importante", {"b": True}),
 BOLD_SAME = {"runs": [("Texto em ", None), ("negrito", {"b": True}),
                       (" mantido.", None)]}
 
+# Numbered clauses: level 0 "%1." and level 1 "%1.%2" of list 1.
+NUMBERING = (
+    '<w:abstractNum w:abstractNumId="0">'
+    '<w:lvl w:ilvl="0"><w:start w:val="1"/><w:numFmt w:val="decimal"/>'
+    '<w:lvlText w:val="%1."/><w:pPr><w:ind w:left="720" w:hanging="360"/>'
+    '</w:pPr></w:lvl>'
+    '<w:lvl w:ilvl="1"><w:start w:val="1"/><w:numFmt w:val="decimal"/>'
+    '<w:lvlText w:val="%1.%2"/><w:pPr><w:ind w:left="1440" w:hanging="720"/>'
+    '</w:pPr></w:lvl></w:abstractNum>'
+    '<w:num w:numId="1"><w:abstractNumId w:val="0"/></w:num>')
+NUM = {"numbering": NUMBERING}
+
+
+def num(text: str, ilvl: int = 0) -> dict:
+    return {"num": (1, ilvl), "runs": [(text, None)]}
+
+
+B2 = B.replace("mensais e sucessivas", "mensais sucessivas")  # a moved edit
+
+
+def _row(*cells: str) -> str:
+    return "<w:tr>" + "".join(
+        f"<w:tc><w:p>{_txt(c)}</w:p></w:tc>" for c in cells) + "</w:tr>"
+
+
+def _table(*rows: str) -> str:
+    return ('<w:tbl><w:tblPr/><w:tblGrid><w:gridCol w:w="2000"/>'
+            '<w:gridCol w:w="2000"/></w:tblGrid>' + "".join(rows) + "</w:tbl>")
+
+
+R1 = _row("Item", "Valor mensal")
+R2 = _row("Serviço de limpeza", "R$ 1.000,00")
+R3 = _row("Serviço de vigilância", "R$ 2.000,00")
+RX = _row("Seguro adicional", "R$ 300,00")
+R2M = _row("Serviço de limpeza", "R$ 1.200,00")
+CELL2_O = ("<w:tr><w:tc><w:p>" + _txt("Observações") + "</w:p></w:tc><w:tc>"
+           "<w:p>" + _txt("Primeira linha da célula.") + "</w:p><w:p>"
+           + _txt("Segunda linha da célula.") + "</w:p></w:tc></w:tr>")
+CELL2_M = ("<w:tr><w:tc><w:p>" + _txt("Observações") + "</w:p></w:tc><w:tc>"
+           "<w:p>" + _txt("Primeira linha da célula.") + "</w:p></w:tc></w:tr>")
+NUM_CELL = ('<w:p><w:pPr><w:numPr><w:ilvl w:val="0"/><w:numId w:val="1"/>'
+            '</w:numPr></w:pPr>' + _txt("{}") + "</w:p>")
+
+
+def _cell_num_row(text: str) -> str:
+    return ("<w:tr><w:tc>" + NUM_CELL.format(text) + "</w:tc><w:tc><w:p>"
+            + _txt("Anexo") + "</w:p></w:tc></w:tr>")
+
+
+def _fn(text: str, nid: int, kind: str = "footnote") -> str:
+    return (f'<w:p>{_txt(text)}<w:r><w:rPr><w:rStyle w:val="Ref"/></w:rPr>'
+            f'<w:{kind}Reference w:id="{nid}"/></w:r></w:p>')
+
+
+NOTE_1 = "Nota sobre o reajuste anual pelo IPCA."
+NOTE_1M = "Nota sobre o reajuste anual pelo IGP-M."
+NOTE_2 = "Nota sobre a multa por atraso no pagamento."
+FN_O = {"footnotes": {"1": [NOTE_1], "2": [NOTE_2]}}
+FN_M = {"footnotes": {"1": [NOTE_1M]}}
+EN_O = {"endnotes": {"1": [NOTE_1], "2": [NOTE_2]}}
+EN_M = {"endnotes": {"1": [NOTE_1]}}
+H_O = {"headers": [["Contrato de prestação de serviços - versão 1"]],
+       "footers": [["Página de rodapé do contrato"]]}
+H_M = {"headers": [["Contrato de prestação de serviços - versão 2"]],
+       "footers": [["Página de rodapé do contrato"]]}
+
 PAIRS = {
     "mixed": ([A, B, "prazo de 30 (trinta) dias", BOLD_SAME, D],
               [A, "prazo de 45 (quarenta e cinco) dias", X, BOLD_SAME, D]),
@@ -209,15 +356,69 @@ PAIRS = {
     "field_added_in_para": ([REF_PLAIN, C], [REF_P, C]),
     "field_removed_in_para": ([REF_P, C], [REF_PLAIN, C]),
     "field_shared_run": ([SHARED_O, A], [SHARED_M, A]),
+    # Moves (value 3/4: make_docx keywords of the original / modified).
+    "move_down": ([A, B, C, D], [A, C, D, B]),
+    "move_up": ([A, B, C, D], [D, A, B, C]),
+    "move_edited": ([A, B, C, D], [A, C, D, B2]),
+    "move_and_edits": ([A, B, C, D], [X, C, A, D.replace("quarta", "5ª"), B2]),
+    # Numbering as text.
+    "num_insert": ([num(A), num(B), num(C)], [num(A), num(X), num(B), num(C)],
+                   NUM),
+    "num_delete": ([num(A), num(B), num(C)], [num(A), num(C)], NUM),
+    "num_trailing_delete": ([num(A), num(B)], [num(A)], NUM),
+    "num_modify_renumber": ([num(A), num(B), num(C)],
+                            [num(X), num(A), num(B2), num(C)], NUM),
+    "num_move": ([num(A), num(B), num(C), num(D)],
+                 [num(A), num(C), num(D), num(B2)], NUM),
+    "num_levels": ([num(A), num(B, 1), num(C, 1), num(D)],
+                   [num(A), num(X, 1), num(B, 1), num(D)], NUM),
+    "num_lost": ([num(A), num(B), C], [num(A), B, C], NUM),
+    "num_gained": ([A, B, C], [A, num(B), C], NUM),
+    # Tables.
+    "table_row_insert": ([A, _table(R1, R2, R3), C],
+                         [A, _table(R1, R2, RX, R3), C]),
+    "table_row_delete": ([A, _table(R1, R2, R3), C], [A, _table(R1, R3), C]),
+    "table_cell_modify": ([A, _table(R1, R2, R3), C],
+                          [A, _table(R1, R2M, R3), C]),
+    "table_cell_para_delete": ([A, _table(R1, CELL2_O), C],
+                               [A, _table(R1, CELL2_M), C]),
+    "table_deleted": ([A, _table(R1, R2), C], [A, C]),
+    "table_inserted": ([A, C], [A, _table(R1, R2), C]),
+    "table_first_rows": ([A, _table(R2, R3), C], [A, _table(RX, R3), C]),
+    "table_numbered_cells": (
+        [A, _table(_cell_num_row(B), _cell_num_row(C)), D],
+        [A, _table(_cell_num_row(X), _cell_num_row(B), _cell_num_row(C)), D],
+        NUM),
+    # Headers, footers and notes.
+    "header_change": ([A], [A], H_O, H_M),
+    "footnote_change_and_removal": ([_fn(A, 1), _fn(B, 2), C],
+                                    [_fn(A, 1), B, C], FN_O, FN_M),
+    "endnote_removal": ([_fn(A, 1, "endnote"), _fn(B, 2, "endnote")],
+                        [_fn(A, 1, "endnote"), B], EN_O, EN_M),
+    "footnote_paragraph_deleted": ([A, _fn(B, 2), C], [A, C],
+                                   {"footnotes": {"2": [NOTE_2]}}, {}),
+    "footnote_ref_moved": ([_fn(A, 1), B, C], [A, B, _fn(C, 1)],
+                           {"footnotes": {"1": [NOTE_1]}}),
 }
 
 
-def _redline(tmp_path, orig_body, mod_body, **kw) -> tuple[Path, Path, Path]:
-    o = make_docx(tmp_path / "o.docx", orig_body)
-    m = make_docx(tmp_path / "m.docx", mod_body)
+def _redline(tmp_path, orig_body, mod_body, kw_o=None, kw_m=None, **kw
+             ) -> tuple[Path, Path, Path]:
+    """Write orig/mod documents (``kw_o``/``kw_m``: make_docx keywords;
+    ``kw_m`` defaults to ``kw_o``) and their redline (``kw``)."""
+    kw_o = kw_o or {}
+    o = make_docx(tmp_path / "o.docx", orig_body, **kw_o)
+    m = make_docx(tmp_path / "m.docx", mod_body,
+                  **(kw_o if kw_m is None else kw_m))
     out = write_redline(compare(read_docx(o), read_docx(m)),
                         tmp_path / "out.docx", **kw)
     return o, m, out
+
+
+def _common_headers(out, doc, side) -> tuple[dict, dict]:
+    mine, theirs = headers_view(out, side), headers_view(doc)
+    keys = mine.keys() & theirs.keys()
+    return ({k: mine[k] for k in keys}, {k: theirs[k] for k in keys})
 
 
 # --- Tests -------------------------------------------------------------------
@@ -225,13 +426,19 @@ def _redline(tmp_path, orig_body, mod_body, **kw) -> tuple[Path, Path, Path]:
 @pytest.mark.parametrize("case", sorted(PAIRS))
 def test_accept_all_equals_modified(tmp_path, case):
     o, m, out = _redline(tmp_path, *PAIRS[case])
-    assert accepted_text(out) == accepted_text(m)
+    assert accepted_text(out) == numbered_text(m)
+    assert notes_view(out, ACCEPT) == notes_view(m)
+    mine, theirs = _common_headers(out, m, ACCEPT)
+    assert mine == theirs
 
 
 @pytest.mark.parametrize("case", sorted(PAIRS))
 def test_reject_all_equals_original(tmp_path, case):
     o, m, out = _redline(tmp_path, *PAIRS[case])
-    assert rejected_text(out) == accepted_text(o)
+    assert rejected_text(out) == numbered_text(o)
+    assert notes_view(out, REJECT) == notes_view(o)
+    mine, theirs = _common_headers(out, o, REJECT)
+    assert mine == theirs
 
 
 def test_helpers_read_plain_documents(tmp_path):
@@ -380,24 +587,26 @@ def test_output_is_valid_zip_and_xml(tmp_path):
                 etree.fromstring(z.read(name))
 
 
-def test_deleted_references_to_original_parts_are_dropped(tmp_path):
-    # Deleted text may not point at notes/relationships of the original
-    # package; the modified side's own references are kept.
+def test_deleted_note_references_point_to_modified_notes(tmp_path):
+    # A deleted reference to a note that still exists in the modified
+    # document points at the modified note's id, inside w:del.
     fn = ('<w:p><w:r><w:t xml:space="preserve">{} </w:t></w:r>'
           '<w:r><w:footnoteReference w:id="{}"/></w:r></w:p>')
-    note = {"1": ["Nota do original."]}
     o = make_docx(tmp_path / "o.docx", [A, fn.format(B, 1), fn.format(C, 1)],
-                  footnotes=note)
-    m = make_docx(tmp_path / "m.docx", [A, fn.format(C + " Alterada.", 1)],
-                  footnotes=note)
+                  footnotes={"1": ["Nota do original."]})
+    m = make_docx(tmp_path / "m.docx", [A, fn.format(C + " Alterada.", 4)],
+                  footnotes={"4": ["Nota do original."]})
     out = write_redline(compare(read_docx(o), read_docx(m)),
                         tmp_path / "out.docx")
-    root = read_back(out)
-    refs = list(root.iter(qn("w:footnoteReference")))
-    assert len(refs) == 1
-    assert not any(a.tag == qn("w:del") for a in refs[0].iterancestors())
+    refs = list(read_back(out).iter(qn("w:footnoteReference")))
+    assert [r.get(qn("w:id")) for r in refs] == ["4", "4"]
+    deleted = [any(a.tag == qn("w:del") for a in r.iterancestors())
+               for r in refs]
+    assert deleted == [True, False]
     assert rejected_text(out) == accepted_text(o)
     assert accepted_text(out) == accepted_text(m)
+    assert notes_view(out, REJECT) == notes_view(o)
+    assert notes_view(out, ACCEPT) == notes_view(m)
 
 
 def _style(style: str, text: str, num: bool = False) -> str:
@@ -430,3 +639,299 @@ def test_accept_all_keeps_modified_paragraph_properties(tmp_path, orig, mod):
     accepted = _resolve(read_back(out), ("w:ins", "w:moveTo"),
                         ("w:del", "w:moveFrom"))
     assert props(accepted) == props(read_back(m))
+
+
+# --- Task 7: moves, numbering, tables, headers/footers, notes -----------------
+
+def _wrapped_in(el: etree._Element, tag: str) -> bool:
+    return el.getparent().tag == qn(tag)
+
+
+def test_move_markup(tmp_path):
+    o, m, out = _redline(tmp_path, [A, B, C, D], [A, C, B2, D])
+    root = read_back(out)
+    ns = {"w": W}
+    starts = {k: root.xpath(f"//w:{k}RangeStart", namespaces=ns)
+              for k in ("moveFrom", "moveTo")}
+    ends = {k: root.xpath(f"//w:{k}RangeEnd", namespaces=ns)
+            for k in ("moveFrom", "moveTo")}
+    assert len(starts["moveFrom"]) == len(starts["moveTo"]) == 1
+    name = starts["moveFrom"][0].get(qn("w:name"))
+    assert re.fullmatch(r"move\d+", name)
+    assert starts["moveTo"][0].get(qn("w:name")) == name
+    for k in ("moveFrom", "moveTo"):
+        start, end = starts[k][0], ends[k]
+        assert len(end) == 1 and end[0].get(qn("w:id")) == start.get(qn("w:id"))
+        assert start.get(qn("w:author")) == "BC Compare"
+        # Range markers sit in the moved paragraph, around its content.
+        p = start.getparent()
+        assert p.tag == qn("w:p") and end[0].getparent() is p
+        assert p.find(f"{qn('w:pPr')}/{qn('w:rPr')}/{qn('w:' + k)}") \
+            is not None
+    assert starts["moveFrom"][0].get(qn("w:id")) != \
+        starts["moveTo"][0].get(qn("w:id"))
+    src = starts["moveFrom"][0].getparent()
+    dst = starts["moveTo"][0].getparent()
+    assert _para_text(src) == B
+    assert _para_text(dst) == B  # kept + deleted text, in place
+    # Source: all runs in w:moveFrom, as deleted text.
+    for r in src.iter(qn("w:r")):
+        assert _wrapped_in(r, "w:moveFrom")
+    assert src.find(f".//{qn('w:t')}") is None
+    # Destination: kept text in w:moveTo; the word edit is a w:del sibling.
+    kept = "".join(t.text for w in dst.findall(qn("w:moveTo"))
+                   for t in w.iter(qn("w:t")))
+    assert kept == B2
+    dels = dst.findall(qn("w:del"))
+    assert ["".join(t.text for t in d.iter(qn("w:delText"))) for d in dels] \
+        == ["e "]
+    assert root.xpath("//w:moveTo//w:del | //w:moveTo//w:ins",
+                      namespaces=ns) == []
+    revs = list(root.iter(qn("w:ins"), qn("w:del"), qn("w:moveFrom"),
+                          qn("w:moveTo"), qn("w:moveFromRangeStart"),
+                          qn("w:moveToRangeStart")))
+    ids = [r.get(qn("w:id")) for r in revs]
+    assert len(ids) == len(set(ids))
+    assert accepted_text(out) == accepted_text(m)
+    assert rejected_text(out) == accepted_text(o)
+
+
+def _numbered(n: int) -> list:
+    return [num(f"Cláusula número {k} do contrato de serviços.")
+            for k in range(1, n + 1)]
+
+
+def _ppr_child(p, tag):
+    return p.find(f"{qn('w:pPr')}/{qn(tag)}")
+
+
+def test_numbering_as_text_default(tmp_path):
+    o, m, out = _redline(tmp_path, _numbered(13) + [num(C)],
+                         _numbered(13) + [num(X), num(C)], NUM)
+    paras = read_back(out).find(qn("w:body")).findall(qn("w:p"))
+    assert all(_ppr_child(p, "w:numPr") is None for p in paras)
+    for p in paras:
+        ind = _ppr_child(p, "w:ind")
+        assert ind is not None
+        assert (ind.get(qn("w:left")), ind.get(qn("w:hanging"))) == \
+            ("720", "360")
+    first = paras[0]
+    runs = [c for c in first if c.tag == qn("w:r")]
+    assert runs[0].findtext(qn("w:t")) == "1."
+    assert runs[1].find(qn("w:tab")) is not None or \
+        runs[0].find(qn("w:tab")) is not None
+    assert first.find(f".//{qn('w:ins')}") is None
+    assert _para_text(first).startswith("1.\t")
+    renumbered = next(p for p in paras if C in _para_text(p))
+    kids = [c for c in renumbered if c.tag != qn("w:pPr")]
+    assert kids[0].tag == qn("w:del")
+    assert "".join(t.text for t in kids[0].iter(qn("w:delText"))) == "14."
+    assert kids[1].tag == qn("w:ins")
+    assert "".join(t.text for t in kids[1].iter(qn("w:t"))) == "15."
+    assert kids[2].tag == qn("w:r") and kids[2].find(qn("w:tab")) is not None
+    inserted = next(p for p in paras if X in _para_text(p))
+    assert _para_text(inserted) == "14.\t" + X
+    assert accepted_text(out) == numbered_text(m)
+    assert rejected_text(out) == numbered_text(o)
+
+
+def test_numbering_own_indent_wins(tmp_path):
+    own = ('<w:p><w:pPr><w:numPr><w:ilvl w:val="0"/><w:numId w:val="1"/>'
+           '</w:numPr><w:ind w:left="1000"/></w:pPr>' + _txt(A) + "</w:p>")
+    o, m, out = _redline(tmp_path, [own, num(B)], [own, num(C)], NUM)
+    p = read_back(out).find(qn("w:body")).find(qn("w:p"))
+    ind = _ppr_child(p, "w:ind")
+    assert (ind.get(qn("w:left")), ind.get(qn("w:hanging"))) == ("1000", "360")
+    tags = [etree.QName(c).localname for c in p.find(qn("w:pPr"))]
+    assert tags.count("ind") == 1
+
+
+def test_numbering_from_style_is_switched_off(tmp_path):
+    styles = ('<w:style w:type="paragraph" w:styleId="Clausula"><w:name '
+              'w:val="Clausula"/><w:pPr><w:numPr><w:numId w:val="1"/></w:numPr>'
+              '</w:pPr></w:style>')
+    item = {"style": "Clausula", "runs": [(A, None)]}
+    o, m, out = _redline(tmp_path, [item, B], [item, C],
+                         {"numbering": NUMBERING, "styles": styles})
+    p = read_back(out).find(qn("w:body")).find(qn("w:p"))
+    numpr = _ppr_child(p, "w:numPr")
+    assert numpr is not None
+    assert numpr.find(qn("w:numId")).get(qn("w:val")) == "0"
+    assert _para_text(p) == "1.\t" + A
+    tags = [etree.QName(c).localname for c in p.find(qn("w:pPr"))]
+    assert tags.index("pStyle") < tags.index("numPr") < tags.index("ind")
+
+
+def test_numbered_accept_keeps_modified_properties(tmp_path):
+    o, m, out = _redline(tmp_path, [num(A), num(B), num(C, 1)],
+                         [num(A), num(C, 1)], NUM)
+    accepted = _resolve(read_back(out), *ACCEPT)
+    inds = [(p.find(f"{qn('w:pPr')}/{qn('w:ind')}").get(qn("w:left")),
+             _ppr_child(p, "w:numPr"))
+            for p in accepted.find(qn("w:body")).iter(qn("w:p"))]
+    assert inds == [("720", None), ("1440", None)]
+
+
+def test_keep_auto_numbering(tmp_path):
+    o, m, out = _redline(tmp_path, _numbered(2) + [num(C)],
+                         _numbered(2) + [num(X), num(C)], NUM,
+                         keep_auto_numbering=True)
+    paras = read_back(out).find(qn("w:body")).findall(qn("w:p"))
+    assert all(_ppr_child(p, "w:numPr") is not None for p in paras)
+    texts = [_para_text(p) for p in paras]
+    assert texts == [f"Cláusula número {k} do contrato de serviços."
+                     for k in (1, 2)] + [X, C]
+    assert accepted_text(out) == accepted_text(m)
+    assert rejected_text(out) == accepted_text(o)
+
+
+def test_keep_auto_numbering_drops_missing_list(tmp_path):
+    other = NUMBERING.replace('w:numId="1"', 'w:numId="9"')
+    o_item = {"num": (1, 0), "runs": [(B, None)]}
+    o, m, out = _redline(tmp_path, [A, o_item, C], [A, C],
+                         {"numbering": NUMBERING}, {"numbering": other},
+                         keep_auto_numbering=True)
+    deleted = [p for p in read_back(out).iter(qn("w:p"))
+               if _para_text(p) == B]
+    assert len(deleted) == 1
+    assert _ppr_child(deleted[0], "w:numPr") is None
+    assert _ppr_child(deleted[0], "w:ind").get(qn("w:left")) == "720"
+
+
+def test_deleted_paragraph_with_missing_list_as_text(tmp_path):
+    other = NUMBERING.replace('w:numId="1"', 'w:numId="9"')
+    o, m, out = _redline(tmp_path, [A, num(B), C], [A, C],
+                         {"numbering": NUMBERING}, {"numbering": other})
+    deleted = [p for p in read_back(out).iter(qn("w:p"))
+               if B in _para_text(p)]
+    assert _para_text(deleted[0]) == "1.\t" + B
+    assert _ppr_child(deleted[0], "w:numPr") is None
+
+
+def test_table_row_insert_delete(tmp_path):
+    o, m, out = _redline(tmp_path, [A, _table(R1, R2, R3), C],
+                         [A, _table(R1, R3, RX), C])
+    rows = read_back(out).find(qn("w:body")).find(qn("w:tbl")).findall(
+        qn("w:tr"))
+    texts = ["|".join(_para_text(p) for p in r.iter(qn("w:p"))) for r in rows]
+    assert texts == ["Item|Valor mensal", "Serviço de limpeza|R$ 1.000,00",
+                     "Serviço de vigilância|R$ 2.000,00",
+                     "Seguro adicional|R$ 300,00"]
+    deleted, inserted = rows[1], rows[3]
+    assert deleted.find(f"{qn('w:trPr')}/{qn('w:del')}") is not None
+    assert deleted.find(f".//{qn('w:t')}") is None
+    assert deleted.find(f".//{qn('w:delText')}") is not None
+    assert inserted.find(f"{qn('w:trPr')}/{qn('w:ins')}") is not None
+    for r in inserted.iter(qn("w:r")):
+        assert _wrapped_in(r, "w:ins")
+    assert rows[0].find(qn("w:trPr")) is None
+    assert accepted_text(out) == accepted_text(m)
+    assert rejected_text(out) == accepted_text(o)
+
+
+def test_table_only_in_original_is_deleted(tmp_path):
+    o, m, out = _redline(tmp_path, [A, _table(R1, R2), C], [A, C])
+    body = read_back(out).find(qn("w:body"))
+    tbl = body.find(qn("w:tbl"))
+    assert tbl is not None
+    assert [etree.QName(c).localname for c in body][:3] == ["p", "tbl", "p"]
+    for tr in tbl.findall(qn("w:tr")):
+        assert tr.find(f"{qn('w:trPr')}/{qn('w:del')}") is not None
+    assert tbl.find(f".//{qn('w:t')}") is None
+    assert tbl.find(qn("w:tblGrid")) is not None
+
+
+def test_header_change_written(tmp_path):
+    o, m, out = _redline(tmp_path, [A], [A], H_O, H_M)
+    hdr = read_back(out, "word/header1.xml")
+    assert hdr.find(f".//{qn('w:del')}") is not None
+    assert hdr.find(f".//{qn('w:ins')}") is not None
+    assert part_text(out, "word/header1.xml", ACCEPT) == \
+        ["Contrato de prestação de serviços - versão 2"]
+    assert part_text(out, "word/header1.xml", REJECT) == \
+        ["Contrato de prestação de serviços - versão 1"]
+    ftr = read_back(out, "word/footer1.xml")
+    assert ftr.find(f".//{qn('w:ins')}") is None
+
+
+def test_header_existing_revisions_are_flattened(tmp_path):
+    rev = 'w:author="Outra Pessoa" w:date="2025-01-01T00:00:00Z"'
+    old_h = (f'<w:p><w:ins w:id="1" {rev}>' + _txt("Cabeçalho antigo")
+             + f'</w:ins><w:del w:id="2" {rev}><w:r><w:delText>x</w:delText>'
+             '</w:r></w:del></w:p>')
+    o, m, out = _redline(tmp_path, [A], [A], {"headers": [["Cabeçalho"]]},
+                         {"headers": [[old_h]]})
+    hdr = read_back(out, "word/header1.xml")
+    for r in hdr.iter(qn("w:ins"), qn("w:del")):
+        assert r.get(qn("w:author")) == "BC Compare"
+    assert part_text(out, "word/header1.xml", ACCEPT) == ["Cabeçalho antigo"]
+    assert part_text(out, "word/header1.xml", REJECT) == ["Cabeçalho"]
+
+
+def test_revision_ids_start_above_untouched_parts():
+    # Ids of parts the writer does not rewrite count, *PrChange and cell
+    # revisions included.
+    from bc_compare.redline_writer import _max_revision_id
+    rev = 'w:author="P" w:date="2025-01-01T00:00:00Z"'
+    root = etree.fromstring(
+        f'<w:comments xmlns:w="{W}"><w:p><w:pPr><w:pPrChange w:id="40" {rev}>'
+        '<w:pPr/></w:pPrChange></w:pPr><w:r><w:rPr><w:rPrChange w:id="41" '
+        f'{rev}><w:rPr/></w:rPrChange></w:rPr></w:r></w:p>'
+        f'<w:tbl><w:tr><w:tc><w:tcPr><w:cellIns w:id="57" {rev}/></w:tcPr>'
+        '</w:tc></w:tr></w:tbl></w:comments>')
+    assert _max_revision_id([root]) == 57
+
+
+def test_footnote_change_written(tmp_path):
+    o, m, out = _redline(tmp_path, [_fn(A, 1), _fn(B, 2), C],
+                         [_fn(A, 1), B, C], FN_O, FN_M)
+    notes = read_back(out, "word/footnotes.xml")
+    by_id = {n.get(qn("w:id")): n for n in notes.findall(qn("w:footnote"))}
+    changed = by_id["1"]
+    assert changed.find(f".//{qn('w:del')}") is not None
+    assert changed.find(f".//{qn('w:ins')}") is not None
+    # The removed note is re-added under a fresh id, all content deleted.
+    assert set(by_id) == {"1", "2"}
+    readded = by_id["2"]
+    assert readded.find(f".//{qn('w:t')}") is None
+    assert "".join(t.text for t in readded.iter(qn("w:delText"))) == NOTE_2
+    # Its reference in the body is deleted text pointing at it.
+    refs = {r.get(qn("w:id")): r
+            for r in read_back(out).iter(qn("w:footnoteReference"))}
+    assert set(refs) == {"1", "2"}
+    assert any(a.tag == qn("w:del") for a in refs["2"].iterancestors())
+    assert not any(a.tag == qn("w:del") for a in refs["1"].iterancestors())
+    assert notes_view(out, ACCEPT) == notes_view(m)
+    assert notes_view(out, REJECT) == notes_view(o)
+
+
+def test_readded_note_gets_fresh_id(tmp_path):
+    # The modified doc reuses id 2 for another note: the re-added one must
+    # not collide.
+    o, m, out = _redline(tmp_path, [_fn(A, 1), _fn(B, 2)],
+                         [_fn(A, 2), B],
+                         {"footnotes": {"1": [NOTE_1], "2": [NOTE_2]}},
+                         {"footnotes": {"2": [NOTE_1]}})
+    ids = [n.get(qn("w:id")) for n in
+           read_back(out, "word/footnotes.xml").findall(qn("w:footnote"))]
+    assert len(ids) == len(set(ids)) == 2
+    assert notes_view(out, REJECT) == notes_view(o)
+    assert notes_view(out, ACCEPT) == notes_view(m)
+
+
+@pytest.mark.parametrize("kind", ["footnote", "endnote"])
+def test_removed_note_without_notes_part(tmp_path, kind):
+    o, m, out = _redline(tmp_path, [_fn(A, 1, kind), C], [A, C],
+                         {f"{kind}s": {"1": [NOTE_1]}}, {})
+    part = f"word/{kind}s.xml"
+    names = zipfile.ZipFile(out).namelist()
+    assert part in names
+    ct = read_back(out, "[Content_Types].xml")
+    assert any(e.get("PartName") == f"/{part}" for e in ct)
+    rels = read_back(out, "word/_rels/document.xml.rels")
+    assert any(r.get("Target") == f"{kind}s.xml"
+               and r.get("Type").endswith(f"/{kind}s") for r in rels)
+    assert len({r.get("Id") for r in rels}) == len(rels)
+    assert notes_view(out, REJECT) == notes_view(o)
+    assert notes_view(out, ACCEPT) == notes_view(m) == []
+    assert read_docx(out).stories  # still readable
