@@ -155,8 +155,9 @@ def test_tables_equal_and_changed(tmp_path):
     top = cmp.stories["body"][1]
     assert isinstance(top, TableOp)
     assert top.orig is not None and top.mod is not None
-    assert [r.op for r in top.rows] == ["delete", "delete", "insert", "insert"]
-    assert cmp.changes
+    assert [r.op for r in top.rows] == ["equal", "modify"]
+    assert [p.op for c in top.rows[1].cells for p in c] == ["equal", "modify"]
+    assert [c.kind for c in cmp.changes] == ["replace"]
     assert all(c.story == "body" for c in cmp.changes)
 
 
@@ -183,3 +184,266 @@ def test_kept_special_run_between_edits_stays_equal():
         ("equal", "pagar "), ("delete", "30"), ("insert", "45"),
         ("equal", "￼"), ("equal", " "), ("delete", "dias"),
         ("insert", "meses")]
+
+
+# --- Task 5: moves, renumbering, tables, stories, change list ---------------
+
+import time
+
+from bc_compare.model import RowOp
+
+E = "Cláusula quinta: as partes elegem o foro central."
+
+NUMBERING = (
+    '<w:abstractNum w:abstractNumId="0">'
+    '<w:lvl w:ilvl="0"><w:start w:val="{start}"/><w:numFmt w:val="decimal"/>'
+    '<w:lvlText w:val="%1."/></w:lvl>'
+    '<w:lvl w:ilvl="1"><w:start w:val="1"/><w:numFmt w:val="decimal"/>'
+    '<w:lvlText w:val="%1.%2"/></w:lvl>'
+    '</w:abstractNum><w:num w:numId="1"><w:abstractNumId w:val="0"/></w:num>')
+
+
+def _num(text, level=0):
+    return {"runs": [(text, None)], "num": (1, level)}
+
+
+def _tbl(*rows):
+    return ("<w:tbl>" + "".join(
+        "<w:tr>" + "".join(f"<w:tc><w:p><w:r><w:t>{c}</w:t></w:r></w:p></w:tc>"
+                           for c in row) + "</w:tr>" for row in rows)
+        + "</w:tbl>")
+
+
+def _ops(cmp, story="body"):
+    return [(op.op, op.orig.text if op.orig else None,
+             op.mod.text if op.mod else None) for op in cmp.stories[story]]
+
+
+def test_move_detected(tmp_path):
+    cmp = _cmp(tmp_path, [A, B, C, E, D], [E, A, B, C, D])
+    ops = cmp.stories["body"]
+    assert [op.op for op in ops] == [
+        "move_to", "equal", "equal", "equal", "move_from", "equal"]
+    to, frm = ops[0], ops[4]
+    assert to.move_id is not None and to.move_id == frm.move_id
+    assert to.mod.text == E and frm.orig.text == E and frm.mod is None
+    assert all(s.kind == "equal" for s in to.segments)
+    assert all(s.kind == "delete" for s in frm.segments)
+    assert [c.kind for c in cmp.changes] == ["move"]
+    ch = cmp.changes[0]
+    assert ch.uid == to.mod.uid
+    assert to.change_ids == [ch.id] and frm.change_ids == [ch.id]
+
+
+def test_move_with_small_edit(tmp_path):
+    p = "As partes elegem o foro da comarca de São Paulo para dirimir dúvidas."
+    p2 = p.replace("dirimir", "resolver")
+    cmp = _cmp(tmp_path, [A, B, C, p, D], [p2, A, B, C, D])
+    ops = cmp.stories["body"]
+    assert [op.op for op in ops] == [
+        "move_to", "equal", "equal", "equal", "move_from", "equal"]
+    assert _seg_text(ops[0], "delete") == "dirimir"
+    assert _seg_text(ops[0], "insert") == "resolver"
+    assert [c.kind for c in cmp.changes] == ["move"]
+
+
+def test_moved_paragraph_keeps_special_run_equal():
+    from bc_compare.differ import story_ops
+    ref_o, ref_m = object(), object()
+    text = "As partes elegem o foro da comarca de São Paulo"
+    po = _para("o:4", [Run(text, None), Run("￼", None, special=ref_o),
+                       Run(" para dirimir dúvidas.", None)])
+    pm = _para("m:0", [Run(text, None), Run("￼", None, special=ref_m),
+                       Run(" para resolver dúvidas.", None)])
+    others = [_para(f"x:{i}", [Run(t, None)]) for i, t in enumerate([A, B, C])]
+    ops = story_ops(others + [po], [pm] + others)
+    to = ops[0]
+    assert to.op == "move_to"
+    refs = [s for s in to.segments if s.text == "￼"]
+    assert len(refs) == 1 and refs[0].kind == "equal" and refs[0].run is pm.runs[1]
+
+
+def test_short_paragraph_not_move(tmp_path):
+    cmp = _cmp(tmp_path, [A, B, C, "Sim.", D], ["Sim.", A, B, C, D])
+    ops = [op.op for op in cmp.stories["body"]]
+    assert "move_to" not in ops and "move_from" not in ops
+    assert sorted(c.kind for c in cmp.changes) == ["delete", "insert"]
+
+
+def test_auto_renumber(tmp_path):
+    numbering = NUMBERING.format(start=13)
+    orig = [_num("Objeto"), _num("Prazo")]
+    mod = [_num("Objeto"), _num("Garantias do contrato"), _num("Prazo")]
+    cmp = _cmp(tmp_path, orig, mod, numbering=numbering)
+    ops = cmp.stories["body"]
+    assert [op.op for op in ops] == ["equal", "insert", "renumber"]
+    rn = ops[2]
+    assert (rn.old_number, rn.new_number) == ("14.", "15.")
+    assert all(s.kind == "equal" for s in rn.segments)
+    changes = [(c.kind, c.old_text, c.new_text) for c in cmp.changes]
+    assert changes == [("insert", "", "Garantias do contrato"),
+                       ("renumber", "14.", "15.")]
+    assert rn.change_ids == [cmp.changes[1].id]
+
+
+def test_typed_renumber(tmp_path):
+    cmp = _cmp(tmp_path, ["14. Prazo"], ["15. Prazo"])
+    op = cmp.stories["body"][0]
+    assert op.op == "renumber"
+    assert (op.old_number, op.new_number) == ("14.", "15.")
+    assert [(c.kind, c.old_text, c.new_text) for c in cmp.changes] == [
+        ("renumber", "14.", "15.")]
+
+
+def test_typed_number_with_text_change_is_modify(tmp_path):
+    cmp = _cmp(tmp_path, ["14. Prazo de vigência"], ["15. Prazo de validade"])
+    op = cmp.stories["body"][0]
+    assert op.op == "modify"
+    assert [c.kind for c in cmp.changes] == ["replace"]
+
+
+def test_table_row_inserted(tmp_path):
+    t_o = _tbl(["a", "b"], ["c", "d"], ["e", "f"])
+    t_m = _tbl(["a", "b"], ["x", "y"], ["c", "d"], ["e", "f"])
+    cmp = _cmp(tmp_path, [A, t_o], [A, t_m])
+    top = cmp.stories["body"][1]
+    assert isinstance(top, TableOp)
+    assert [r.op for r in top.rows] == ["equal", "insert", "equal", "equal"]
+    assert all(isinstance(r, RowOp) for r in top.rows)
+    ins = top.rows[1]
+    assert [p.op for c in ins.cells for p in c] == ["insert", "insert"]
+    assert len(cmp.changes) == 1
+    ch = cmp.changes[0]
+    assert ch.kind == "insert" and "x" in ch.new_text and "y" in ch.new_text
+    assert ins.change_ids == [ch.id]
+
+
+def test_table_brief_three_rows_middle_insert(tmp_path):
+    t_o = _tbl(["Preço", "100"], ["Prazo", "30"])
+    t_m = _tbl(["Preço", "100"], ["Multa", "10%"], ["Prazo", "30"])
+    cmp = _cmp(tmp_path, [t_o], [t_m])
+    assert [r.op for r in cmp.stories["body"][0].rows] == ["equal", "insert", "equal"]
+
+
+def test_table_cell_text_changed(tmp_path):
+    t_o = _tbl(["Preço total", "cem reais por mês"], ["Prazo", "30 dias"])
+    t_m = _tbl(["Preço total", "duzentos reais por mês"], ["Prazo", "30 dias"])
+    cmp = _cmp(tmp_path, [t_o], [t_m])
+    top = cmp.stories["body"][0]
+    assert [r.op for r in top.rows] == ["modify", "equal"]
+    cells = top.rows[0].cells
+    assert [[p.op for p in c] for c in cells] == [["equal"], ["modify"]]
+    assert _seg_text(cells[1][0], "delete") == "cem"
+    assert _seg_text(cells[1][0], "insert") == "duzentos"
+    assert [c.kind for c in cmp.changes] == ["replace"]
+    assert top.rows[0].change_ids == [cmp.changes[0].id]
+
+
+def test_table_reshaped(tmp_path):
+    t_o = _tbl(["a", "b"], ["c", "d"])
+    t_m = _tbl(["a", "b", "1"], ["c", "d", "2"])
+    cmp = _cmp(tmp_path, [A, t_o], [A, t_m])
+    top = cmp.stories["body"][1]
+    assert isinstance(top, TableOp)
+    assert top.orig is not None and top.mod is not None
+    assert [r.op for r in top.rows] == ["delete", "delete", "insert", "insert"]
+
+
+def test_header_and_footnote_changes(tmp_path):
+    ref = '<w:r><w:footnoteReference w:id="1"/></w:r>'
+    body = [f"<w:p><w:r><w:t>Texto</w:t></w:r>{ref}</w:p>"]
+    o = read_docx(make_docx(tmp_path / "o.docx", body,
+                            headers=[["Contrato de serviços"]],
+                            footnotes={1: ["Conforme a lei vigente."]}))
+    m = read_docx(make_docx(tmp_path / "m.docx", body,
+                            headers=[["Contrato de obras"]],
+                            footnotes={1: ["Conforme a lei aplicável."]}))
+    cmp = compare(o, m)
+    assert [(c.story, c.location, c.kind) for c in cmp.changes] == [
+        ("header:default:0", "Cabeçalho", "replace"),
+        ("footnote:1", "Nota de rodapé 1", "replace")]
+
+
+def test_change_location_uses_clause_number(tmp_path):
+    numbering = NUMBERING.format(start=15)
+    orig = [_num("Pagamento"), _num("Primeiro item", 1), _num("O preço é fixo.", 1)]
+    mod = [_num("Pagamento"), _num("Primeiro item", 1), _num("O preço é variável.", 1)]
+    cmp = _cmp(tmp_path, orig, mod, numbering=numbering)
+    assert [c.location for c in cmp.changes] == ["Cl. 15.2"]
+
+
+def test_deleted_clause_location_uses_own_number(tmp_path):
+    numbering = NUMBERING.format(start=4)
+    orig = [_num("Objeto do contrato"), _num("Penalidades por atraso na entrega"),
+            "Texto final do contrato."]
+    mod = [_num("Objeto do contrato"), "Texto final do contrato."]
+    cmp = _cmp(tmp_path, orig, mod, numbering=numbering)
+    assert [(c.kind, c.location) for c in cmp.changes] == [("delete", "Cl. 5")]
+
+
+def test_short_word_edit_pairs_as_modify(tmp_path):
+    cmp = _cmp(tmp_path, [A, "Objeto", C], [A, "Objetivo", C])
+    ops = cmp.stories["body"]
+    assert [op.op for op in ops] == ["equal", "modify", "equal"]
+    assert [c.kind for c in cmp.changes] == ["replace"]
+
+
+def test_changes_in_document_order(tmp_path):
+    ref = '<w:r><w:footnoteReference w:id="1"/></w:r>'
+    o_body = [A, f"<w:p><w:r><w:t>{B}</w:t></w:r>{ref}</w:p>", C]
+    m_body = [A + " Novo.", f"<w:p><w:r><w:t>{B}</w:t></w:r>{ref}</w:p>",
+              C.replace("doze", "vinte")]
+    kw_o = dict(headers=[["Topo antigo"]], footers=[["Rodapé antigo"]],
+                footnotes={1: ["Nota antiga."]})
+    kw_m = dict(headers=[["Topo novo"]], footers=[["Rodapé novo"]],
+                footnotes={1: ["Nota nova."]})
+    o = read_docx(make_docx(tmp_path / "o.docx", o_body, **kw_o))
+    m = read_docx(make_docx(tmp_path / "m.docx", m_body, **kw_m))
+    cmp = compare(o, m)
+    ids = [c.id for c in cmp.changes]
+    assert ids == sorted(ids) == list(range(1, len(ids) + 1))
+    stories = [c.story.split(":")[0] for c in cmp.changes]
+    assert stories == ["body", "body", "header", "footer", "footnote"]
+    assert list(cmp.stories)[:4] == [
+        "body", "header:default:0", "footer:default:0", "footnote:1"]
+    assert cmp.changes[0].uid == cmp.stories["body"][0].mod.uid
+
+
+def test_change_snippets_are_short(tmp_path):
+    long_o = "Introdução " + "palavra " * 60 + "valor antigo " + "fim " * 40
+    long_m = long_o.replace("valor antigo", "valor novo")
+    cmp = _cmp(tmp_path, [long_o, A], [long_m, A, "Inserido " * 40])
+    assert [c.kind for c in cmp.changes] == ["replace", "insert"]
+    for c in cmp.changes:
+        assert len(c.old_text) <= 120 and len(c.new_text) <= 120
+    assert "antigo" in cmp.changes[0].old_text
+    assert "novo" in cmp.changes[0].new_text
+    assert cmp.changes[1].new_text.startswith("Inserido")
+
+
+def test_performance_1500_paragraphs(tmp_path):
+    import random
+    rnd = random.Random(7)
+    vocab = ("contrato parte preço prazo multa foro serviço pagamento obrigação "
+             "rescisão vigência cláusula garantia entrega aviso").split()
+    paras = [" ".join(rnd.choice(vocab) for _ in range(rnd.randint(15, 40)))
+             + f" item {i}." for i in range(1500)]
+    mod = list(paras)
+    for k, i in enumerate(sorted(rnd.sample(range(1500), 75), reverse=True)):
+        if k % 3 == 0:
+            mod[i] = "alterado " + mod[i].split(" ", 1)[1]
+        elif k % 3 == 1:
+            del mod[i]
+        else:
+            mod.insert(i, "Parágrafo inserido número " + str(i))
+    numbering = NUMBERING.format(start=1)
+    o = read_docx(make_docx(tmp_path / "o.docx", [_num(p) for p in paras],
+                            numbering=numbering))
+    m = read_docx(make_docx(tmp_path / "m.docx", [_num(p) for p in mod],
+                            numbering=numbering))
+    t0 = time.perf_counter()
+    cmp = compare(o, m)
+    elapsed = time.perf_counter() - t0
+    assert elapsed < 5
+    kinds = {c.kind for c in cmp.changes}
+    assert {"insert", "delete", "replace", "renumber"} <= kinds
