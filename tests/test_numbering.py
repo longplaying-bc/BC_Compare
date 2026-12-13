@@ -82,7 +82,41 @@ def test_numid_zero_disables(tmp_path):
 
 def test_reader_sets_number(tmp_path):
     n = absnum(0, lvl(0)) + num(1, 0)
-    assert labels(tmp_path, items(0), n) == ["1."]
+    body = [{"runs": [("Primeira", None)], "num": (1, 0)}, "Sem numero",
+            {"runs": [("Segunda", None)], "num": (1, 0)}]
+    path = make_docx(tmp_path / "d.docx", body, numbering=n)
+    paras = read_docx(path).stories["body"].blocks
+    assert [p.number for p in paras] == ["1.", None, "2."]
+    assert [p.text for p in paras] == ["Primeira", "Sem numero", "Segunda"]
+
+
+def _restart_labels(tmp_path, restart):
+    extra = "" if restart is None else f'<w:lvlRestart w:val="{restart}"/>'
+    n = absnum(0, lvl(0), lvl(1, text="%1.%2"),
+               lvl(2, text="%3)", extra=extra)) + num(1, 0)
+    # level 3 counts, then level 2 advances, level 3 again, level 1 advances, level 3 again
+    return labels(tmp_path, items(0, 1, 2, 1, 2, 0, 1, 2), n)
+
+
+def test_lvlrestart_default_restarts_on_any_shallower(tmp_path):
+    assert _restart_labels(tmp_path, None) == [
+        "1.", "1.1", "1)", "1.2", "1)", "2.", "2.1", "1)"]
+
+
+def test_lvlrestart_zero_never_restarts(tmp_path):
+    assert _restart_labels(tmp_path, 0) == [
+        "1.", "1.1", "1)", "1.2", "2)", "2.", "2.1", "3)"]
+
+
+def test_lvlrestart_one_restarts_only_after_level_one(tmp_path):
+    # advancing level 2 must NOT restart level 3; advancing level 1 must
+    assert _restart_labels(tmp_path, 1) == [
+        "1.", "1.1", "1)", "1.2", "2)", "2.", "2.1", "1)"]
+
+
+def test_lvlrestart_two_restarts_after_level_two_or_one(tmp_path):
+    assert _restart_labels(tmp_path, 2) == [
+        "1.", "1.1", "1)", "1.2", "1)", "2.", "2.1", "1)"]
 
 
 def test_level_ppr_returns_level_indent():
