@@ -1,0 +1,100 @@
+from lxml import etree
+
+from bc_compare.docx_reader import read_docx
+from bc_compare.numbering import NumberingResolver
+from bc_compare.ooxml import NS, qn
+from tests.docx_factory import make_docx
+
+W = NS["w"]
+
+
+def lvl(i, fmt="decimal", text="%1.", start=None, extra=""):
+    s = f'<w:start w:val="{start}"/>' if start is not None else ""
+    return (f'<w:lvl w:ilvl="{i}">{s}<w:numFmt w:val="{fmt}"/>'
+            f'<w:lvlText w:val="{text}"/>{extra}</w:lvl>')
+
+
+def absnum(aid, *lvls):
+    return f'<w:abstractNum w:abstractNumId="{aid}">{"".join(lvls)}</w:abstractNum>'
+
+
+def num(nid, aid, override=""):
+    return (f'<w:num w:numId="{nid}"><w:abstractNumId w:val="{aid}"/>'
+            f'{override}</w:num>')
+
+
+def labels(tmp_path, body, numbering, styles=None):
+    path = make_docx(tmp_path / "d.docx", body, numbering=numbering, styles=styles)
+    return [p.number for p in read_docx(path).stories["body"].blocks]
+
+
+def items(*levels, nid=1):
+    return [{"runs": [("x", None)], "num": (nid, i)} for i in levels]
+
+
+def test_decimal_sequence(tmp_path):
+    n = absnum(0, lvl(0)) + num(1, 0)
+    assert labels(tmp_path, items(0, 0, 0), n) == ["1.", "2.", "3."]
+
+
+def test_multilevel(tmp_path):
+    n = absnum(0, lvl(0), lvl(1, text="%1.%2")) + num(1, 0)
+    assert labels(tmp_path, items(0, 1, 1, 0, 1), n) == [
+        "1.", "1.1", "1.2", "2.", "2.1"]
+
+
+def test_formats(tmp_path):
+    n = (absnum(0, lvl(0, "lowerLetter", "(%1)")) + num(1, 0)
+         + absnum(1, lvl(0, "upperRoman", "%1")) + num(2, 1)
+         + absnum(2, lvl(0, "decimalZero", "%1")) + num(3, 2))
+    body = items(0, 0, nid=1) + items(0, 0, nid=2) + items(0, nid=3)
+    assert labels(tmp_path, body, n) == ["(a)", "(b)", "I", "II", "01"]
+
+
+def test_start_and_override(tmp_path):
+    n = (absnum(0, lvl(0, start=5)) + num(1, 0)
+         + num(2, 0, '<w:lvlOverride w:ilvl="0"><w:startOverride w:val="10"/>'
+                     '</w:lvlOverride>'))
+    body = items(0, nid=1) + items(0, nid=2)
+    assert labels(tmp_path, body, n) == ["5.", "10."]
+
+
+def test_style_based_numbering(tmp_path):
+    n = absnum(0, lvl(0)) + num(1, 0)
+    styles = ('<w:style w:type="paragraph" w:styleId="Clausula"><w:name w:val="C"/>'
+              '<w:pPr><w:numPr><w:numId w:val="1"/></w:numPr></w:pPr></w:style>'
+              '<w:style w:type="paragraph" w:styleId="Sub"><w:name w:val="S"/>'
+              '<w:basedOn w:val="Clausula"/></w:style>')
+    body = [{"style": "Clausula", "runs": [("a", None)]},
+            {"style": "Sub", "runs": [("b", None)]}, "plain"]
+    assert labels(tmp_path, body, n, styles) == ["1.", "2.", None]
+
+
+def test_bullet_is_none(tmp_path):
+    n = absnum(0, lvl(0, "bullet", "•")) + num(1, 0)
+    assert labels(tmp_path, items(0), n) == [None]
+
+
+def test_numid_zero_disables(tmp_path):
+    n = absnum(0, lvl(0)) + num(1, 0)
+    assert labels(tmp_path, items(0, nid=0), n) == [None]
+
+
+def test_reader_sets_number(tmp_path):
+    n = absnum(0, lvl(0)) + num(1, 0)
+    assert labels(tmp_path, items(0), n) == ["1."]
+
+
+def test_level_ppr_returns_level_indent():
+    numbering = etree.fromstring(
+        f'<w:numbering xmlns:w="{W}">'
+        + absnum(0, lvl(0, extra='<w:pPr><w:ind w:left="720" w:hanging="360"/></w:pPr>'))
+        + num(1, 0) + "</w:numbering>")
+    p = etree.fromstring(
+        f'<w:p xmlns:w="{W}"><w:pPr><w:numPr><w:ilvl w:val="0"/>'
+        '<w:numId w:val="1"/></w:numPr></w:pPr></w:p>')
+    r = NumberingResolver(numbering, None)
+    ppr = r.level_ppr(p)
+    assert ppr.find(qn("w:ind")).get(qn("w:left")) == "720"
+    assert r.label(p) == "1."  # level_ppr did not advance the counter
+    assert r.level_ppr(etree.fromstring(f'<w:p xmlns:w="{W}"/>')) is None

@@ -5,6 +5,7 @@ from pathlib import Path
 
 from lxml import etree
 
+from .numbering import NumberingResolver
 from .model import Document, Para, Run, Story
 from .ooxml import load_package, qn
 
@@ -78,8 +79,13 @@ def read_docx(path: str | Path) -> Document:
            if name.endswith((".xml", ".rels"))}
     root = xml["word/document.xml"]
     body = root.find(qn("w:body"))
-    blocks = [_read_para(p, f"body:{i}")
-              for i, p in enumerate(_body_paragraphs(body))]
+    resolver = NumberingResolver(xml.get("word/numbering.xml"),
+                                 xml.get("word/styles.xml"))
+    blocks = []
+    for i, p in enumerate(_body_paragraphs(body)):
+        para = _read_para(p, f"body:{i}")
+        para.number = resolver.label(p)
+        blocks.append(para)
     story = Story(key="body", label="Corpo", part_name="word/document.xml",
                   blocks=blocks, element=body)
     return Document(path=path, parts=parts, xml=xml, stories={"body": story})
