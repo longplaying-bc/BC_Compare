@@ -436,6 +436,12 @@ def test_performance_1500_paragraphs(tmp_path):
             del mod[i]
         else:
             mod.insert(i, "Parágrafo inserido número " + str(i))
+    # 10 long paragraphs moved elsewhere, half with a one-word edit
+    for k in range(10):
+        p = mod.pop(100 + k * 120)
+        if k % 2:
+            p = p.replace(" ", " ajustado ", 1)
+        mod.insert(rnd.randrange(len(mod)), p)
     numbering = NUMBERING.format(start=1)
     o = read_docx(make_docx(tmp_path / "o.docx", [_num(p) for p in paras],
                             numbering=numbering))
@@ -446,4 +452,94 @@ def test_performance_1500_paragraphs(tmp_path):
     elapsed = time.perf_counter() - t0
     assert elapsed < 5
     kinds = {c.kind for c in cmp.changes}
-    assert {"insert", "delete", "replace", "renumber"} <= kinds
+    assert {"insert", "delete", "replace", "renumber", "move"} <= kinds
+    assert sum(c.kind == "move" for c in cmp.changes) == 10
+
+
+# --- Task 5 review fixes -----------------------------------------------------
+
+def test_move_with_spread_out_accent_fixes(tmp_path):
+    p = ("A contratada devera observar a clausula especifica sobre "
+         "responsabilidade tecnica e garantia contratual durante a vigencia")
+    p2 = (p.replace("devera", "deverá").replace("clausula", "cláusula")
+          .replace("especifica", "específica").replace("tecnica", "técnica")
+          .replace("vigencia", "vigência"))
+    cmp = _cmp(tmp_path, [A, B, C, p], [p2, A, B, C])
+    ops = cmp.stories["body"]
+    assert [op.op for op in ops] == [
+        "move_to", "equal", "equal", "equal", "move_from"]
+    assert [c.kind for c in cmp.changes] == ["move"]
+
+
+AMOUNTS = [("1.500", "2.000"), ("10.5", "12.5"),
+           ("1.000 unidades", "2.000 unidades"), ("A. Silva", "B. Silva")]
+
+
+def test_amounts_in_table_cells_are_not_renumber(tmp_path):
+    t_o = _tbl(*[["Item", old] for old, _ in AMOUNTS])
+    t_m = _tbl(*[["Item", new] for _, new in AMOUNTS])
+    cmp = _cmp(tmp_path, [t_o], [t_m])
+    rows = cmp.stories["body"][0].rows
+    assert [r.cells[1][0].op for r in rows] == ["modify"] * 4
+    assert [c.kind for c in cmp.changes] == ["replace"] * 4
+
+
+def test_amounts_in_body_are_not_renumber(tmp_path):
+    pairs = AMOUNTS[:3]
+    cmp = _cmp(tmp_path, [A] + [o for o, _ in pairs] + [B],
+               [A] + [m for _, m in pairs] + [B])
+    ops = cmp.stories["body"]
+    assert [op.op for op in ops] == ["equal"] + ["modify"] * 3 + ["equal"]
+    assert [c.kind for c in cmp.changes] == ["replace"] * 3
+
+
+def test_location_falls_back_to_typed_number(tmp_path):
+    cmp = _cmp(tmp_path,
+               ["14. Prazo de vigência", "O prazo é de doze meses.",
+                "15. Multa por atraso na entrega"],
+               ["14. Prazo de vigência", "O prazo é de vinte meses."])
+    assert [(c.kind, c.location) for c in cmp.changes] == [
+        ("replace", "Cl. 14"), ("delete", "Cl. 15")]
+
+
+def _notes_body(ids):
+    refs = "".join(f'<w:r><w:t>T{i}</w:t></w:r>'
+                   f'<w:r><w:footnoteReference w:id="{i}"/></w:r>' for i in ids)
+    return [f"<w:p>{refs}</w:p>"]
+
+
+N1 = "Conforme a Lei 8.666 de 1993 e alterações."
+N2 = "Ver anexo técnico de especificações do serviço."
+N3 = "Valores corrigidos anualmente pelo IPCA."
+N_NEW = "Nova nota sobre garantias e seguros exigidos."
+
+
+def test_footnote_inserted_before_existing_notes(tmp_path):
+    o = read_docx(make_docx(tmp_path / "o.docx", _notes_body([1, 2]),
+                            footnotes={1: [N1], 2: [N2]}))
+    m = read_docx(make_docx(tmp_path / "m.docx", _notes_body([3, 1, 2]),
+                            footnotes={1: [N1], 2: [N2], 3: [N_NEW]}))
+    cmp = compare(o, m)
+    notes = [k for k in cmp.stories if k.startswith("footnote")]
+    assert notes == ["footnote:1", "footnote:2", "footnote:3"]
+    assert [op.op for op in cmp.stories["footnote:1"]] == ["insert"]
+    assert [op.op for op in cmp.stories["footnote:2"]] == ["equal"]
+    assert [op.op for op in cmp.stories["footnote:3"]] == ["equal"]
+    note_changes = [c for c in cmp.changes if c.story.startswith("footnote")]
+    assert [(c.story, c.kind, c.location) for c in note_changes] == [
+        ("footnote:1", "insert", "Nota de rodapé 1")]
+
+
+def test_footnote_deleted_in_the_middle(tmp_path):
+    o = read_docx(make_docx(tmp_path / "o.docx", _notes_body([1, 2, 3]),
+                            footnotes={1: [N1], 2: [N2], 3: [N3]}))
+    m = read_docx(make_docx(tmp_path / "m.docx", _notes_body([1, 3]),
+                            footnotes={1: [N1], 3: [N3]}))
+    cmp = compare(o, m)
+    notes = [k for k in cmp.stories if k.startswith("footnote")]
+    assert notes == ["footnote:1", "footnote:del:2", "footnote:2"]
+    assert [op.op for op in cmp.stories["footnote:del:2"]] == ["delete"]
+    assert [op.op for op in cmp.stories["footnote:2"]] == ["equal"]
+    note_changes = [c for c in cmp.changes if c.story.startswith("footnote")]
+    assert [(c.story, c.kind, c.location) for c in note_changes] == [
+        ("footnote:del:2", "delete", "Nota de rodapé 2")]

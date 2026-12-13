@@ -8,7 +8,7 @@ from difflib import SequenceMatcher
 from itertools import count
 
 from .model import (Block, Change, Comparison, Document, Op, Para, ParaOp,
-                    Row, RowOp, Segment, Table, TableOp)
+                    Row, RowOp, Segment, Story, Table, TableOp)
 
 _TOKEN_RE = re.compile(r"\w+|\s+|[^\w\s]")
 _WORD_RE = re.compile(r"\w")
@@ -339,15 +339,29 @@ def align_blocks(orig: list[Block], mod: list[Block]
 # --- Ops ---------------------------------------------------------------------
 
 # A typed clause number at the start of a paragraph: "14.", "15.2", "3)",
-# "a)", "(b)", "iv." followed by whitespace or the end of the text.
+# "a)", "(b)", "iv.", followed by whitespace.
 _LEAD_NUM_RE = re.compile(
     r"\s*(\d+(?:\.\d+)*[.)]|\d+(?:\.\d+)+|[a-zA-Z][.)]|\([a-zA-Z0-9]+\)"
-    r"|[ivxlcdmIVXLCDM]+[.)])(?=\s|$)")
+    r"|[ivxlcdmIVXLCDM]+[.)])(?=\s)")
+# Amounts with a thousands separator ("1.500", "2.000.000") are not numbers.
+_THOUSANDS_RE = re.compile(r"\d{1,3}(?:\.\d{3})+[.)]?")
+
+
+def _typed_number(text: str) -> re.Match | None:
+    """The leading typed clause number of a paragraph, if it has one.
+
+    The number must be followed by text, and must not look like an amount.
+    """
+    m = _LEAD_NUM_RE.match(text)
+    if (m is None or not text[m.end():].strip()
+            or _THOUSANDS_RE.fullmatch(m.group(1))):
+        return None
+    return m
 
 
 def _typed_renumber(a: str, b: str) -> tuple[str, str] | None:
     """(old, new) when two texts differ only in their leading number."""
-    ma, mb = _LEAD_NUM_RE.match(a), _LEAD_NUM_RE.match(b)
+    ma, mb = _typed_number(a), _typed_number(b)
     if (ma and mb and ma.group(1) != mb.group(1)
             and a[:ma.start(1)] == b[:mb.start(1)]
             and a[ma.end():] == b[mb.end():]):
@@ -355,11 +369,14 @@ def _typed_renumber(a: str, b: str) -> tuple[str, str] | None:
     return None
 
 
-def para_op(orig: Para | None, mod: Para | None) -> ParaOp:
+def para_op(orig: Para | None, mod: Para | None, *,
+            typed_numbers: bool = True) -> ParaOp:
     """Op for an aligned paragraph pair.
 
-    A pair with equal text but a different automatic number, or whose texts
-    differ only in a typed leading number, is a ``renumber``.
+    A pair with equal text but a different automatic number, or (when
+    ``typed_numbers``; not in table cells, where leading numbers are mostly
+    amounts) whose texts differ only in a typed leading number, is a
+    ``renumber``.
     """
     segments = diff_para(orig, mod)
     if orig is None:
@@ -371,7 +388,7 @@ def para_op(orig: Para | None, mod: Para | None) -> ParaOp:
             return ParaOp("renumber", orig, mod, segments,
                           old_number=orig.number, new_number=mod.number)
         return ParaOp("equal", orig, mod, segments)
-    typed = _typed_renumber(orig.text, mod.text)
+    typed = _typed_renumber(orig.text, mod.text) if typed_numbers else None
     if typed is not None:
         return ParaOp("renumber", orig, mod, segments,
                       old_number=typed[0], new_number=typed[1])
@@ -393,8 +410,11 @@ def _row_pair(r_o: Row, r_m: Row) -> list[RowOp]:
     differs."""
     if len(r_o.cells) != len(r_m.cells):
         return [_row_one_side(r_o, "delete"), _row_one_side(r_m, "insert")]
-    cells = [[para_op(c_o[0], c_m[0])] if len(c_o) == len(c_m) == 1
-             else [para_op(p_o, p_m) for p_o, p_m in align_blocks(c_o, c_m)]
+    def cell_op(p_o: Para | None, p_m: Para | None) -> ParaOp:
+        return para_op(p_o, p_m, typed_numbers=False)
+
+    cells = [[cell_op(c_o[0], c_m[0])] if len(c_o) == len(c_m) == 1
+             else [cell_op(p_o, p_m) for p_o, p_m in align_blocks(c_o, c_m)]
              for c_o, c_m in zip(r_o.cells, r_m.cells)]
     changed = any(p.op != "equal" for c in cells for p in c)
     return [RowOp("modify" if changed else "equal", r_o, r_m, cells)]
@@ -439,28 +459,79 @@ def table_op(orig: Table | None, mod: Table | None) -> TableOp:
 
 MOVE_RATIO = 0.90
 MOVE_MIN_LEN = 20
-# Cheap prefilter before the character ratio, for paragraphs of at least
-# _MOVE_BIGRAM_MIN words: share of distinct word bigrams in common. Text that
-# is 90% equal by characters keeps most of its bigrams; unrelated text built
-# from the same vocabulary does not.
-_MOVE_BIGRAM_MIN = 8
-_MOVE_BIGRAM_SHARE = 0.5
-# Two lengths can only reach MOVE_RATIO if min/max >= this.
+# Two lengths can only reach MOVE_RATIO if min/max >= this (exact bound).
 _MOVE_LEN_SHARE = MOVE_RATIO / (2 - MOVE_RATIO)
+# Work budget for exact similarity checks, in rough character-pair units
+# (quick_ratio ~ 3 per character, ratio ~ product of lengths); about 1-2 s.
+# Below it every candidate pair in the length window is checked exactly.
+# Above it (only when very many paragraphs are left over, e.g. comparing
+# unrelated documents) pairs are checked in order of shared word bigrams,
+# so likely moves are checked first, until the budget runs out; pairs with
+# under _MOVE_RANK_FLOOR of their bigrams in common are then not checked.
+_MOVE_WORK = 30_000_000
+_MOVE_RANK_FLOOR = 0.2
+
+
+def _bigrams(text: str) -> set[tuple[str, str]]:
+    words = text.split()
+    return set(zip(words, words[1:]))
 
 
 def _move_candidates(ops: list[Op], kind: str, side: str
-                     ) -> list[tuple[int, str, set | None]]:
+                     ) -> list[tuple[int, str]]:
     out = []
     for k, op in enumerate(ops):
         if isinstance(op, ParaOp) and op.op == kind:
             text = _norm(getattr(op, side).text)
             if len(text) >= MOVE_MIN_LEN:
-                words = text.split()
-                bigrams = (set(zip(words, words[1:]))
-                           if len(words) >= _MOVE_BIGRAM_MIN else None)
-                out.append((k, text, bigrams))
+                out.append((k, text))
     return out
+
+
+def _move_scores(dels: list[tuple[int, str]], ins: list[tuple[int, str]]
+                 ) -> list[tuple[float, int, int]]:
+    """(-ratio, op index of delete, op index of insert) for every pair with
+    character similarity >= MOVE_RATIO, within the work budget."""
+    dels = sorted(dels, key=lambda c: len(c[1]))
+    del_lens = [len(c[1]) for c in dels]
+    windows = []
+    work = 0
+    for b, (_, t_m) in enumerate(ins):
+        lo = bisect_left(del_lens, len(t_m) * _MOVE_LEN_SHARE)
+        hi = bisect_right(del_lens, len(t_m) / _MOVE_LEN_SHARE)
+        windows.append((lo, hi))
+        work += sum(del_lens[lo:hi]) * len(t_m)
+    if work <= _MOVE_WORK:
+        pairs = [(a, b) for b, (lo, hi) in enumerate(windows)
+                 for a in range(lo, hi)]
+    else:
+        bg_o = [_bigrams(t) for _, t in dels]
+        ranked: list[tuple[float, int, int]] = []
+        for b, (lo, hi) in enumerate(windows):
+            bg_m = _bigrams(ins[b][1])
+            for a in range(lo, hi):
+                size = max(len(bg_m), len(bg_o[a])) or 1
+                share = len(bg_m & bg_o[a]) / size
+                if share >= _MOVE_RANK_FLOOR:
+                    ranked.append((-share, a, b))
+        ranked.sort()
+        pairs = [(a, b) for _, a, b in ranked]
+    scored: list[tuple[float, int, int]] = []
+    sm = SequenceMatcher(None, autojunk=False)
+    work = 0
+    for a, b in pairs:
+        (i, t_o), (j, t_m) = dels[a], ins[b]
+        work += 3 * (len(t_o) + len(t_m))
+        if work > _MOVE_WORK:
+            break
+        sm.set_seqs(t_o, t_m)
+        if sm.quick_ratio() < MOVE_RATIO:
+            continue
+        work += len(t_o) * len(t_m)
+        r = sm.ratio()
+        if r >= MOVE_RATIO:
+            scored.append((-r, i, j))
+    return scored
 
 
 def _detect_moves(ops: list[Op], move_ids: Iterator[int]) -> None:
@@ -472,29 +543,20 @@ def _detect_moves(ops: list[Op], move_ids: Iterator[int]) -> None:
     deleted); the ``move_to`` op carries the word diff from the original.
     """
     ins = _move_candidates(ops, "insert", "mod")
-    dels = sorted(_move_candidates(ops, "delete", "orig"),
-                  key=lambda c: len(c[1]))
+    dels = _move_candidates(ops, "delete", "orig")
     if not dels or not ins:
         return
-    del_lens = [len(c[1]) for c in dels]
+    # Identical text is the best possible match: pair it without scoring.
+    by_text: dict[str, list[int]] = {}
+    for i, t_o in dels:
+        by_text.setdefault(t_o, []).append(i)
     scored: list[tuple[float, int, int]] = []
-    sm = SequenceMatcher(None, autojunk=False)
-    for j, t_m, b_m in ins:
-        lo = bisect_left(del_lens, len(t_m) * _MOVE_LEN_SHARE)
-        hi = bisect_right(del_lens, len(t_m) / _MOVE_LEN_SHARE)
-        if lo == hi:
-            continue
-        sm.set_seq2(t_m)
-        for i, t_o, b_o in dels[lo:hi]:
-            if (b_o is not None and b_m is not None and len(b_o & b_m)
-                    < _MOVE_BIGRAM_SHARE * max(len(b_o), len(b_m))):
-                continue
-            sm.set_seq1(t_o)
-            if sm.quick_ratio() < MOVE_RATIO:
-                continue
-            r = sm.ratio()
-            if r >= MOVE_RATIO:
-                scored.append((-r, i, j))
+    for j, t_m in ins:
+        if by_text.get(t_m):
+            scored.append((-1.0, by_text[t_m].pop(0), j))
+    paired = {k for _, i, j in scored for k in (i, j)}
+    scored += _move_scores([c for c in dels if c[0] not in paired],
+                           [c for c in ins if c[0] not in paired])
     scored.sort()
     used: set[int] = set()
     for _, i, j in scored:
@@ -574,10 +636,11 @@ class _ChangeCollector:
     """Assigns Change entries, in document order, to the changed ops of one
     comparison.
 
-    Location is the op's own clause number when its paragraph is numbered,
-    else the nearest numbered paragraph above it (in the original document
-    for ops present only there, otherwise preferring the modified one), else
-    the story label. A move gets one Change, placed at its ``move_to``.
+    Location is the op's own clause number when its paragraph is numbered
+    (automatic number, else a typed leading number outside tables), else
+    the nearest numbered paragraph above it (in the original document for
+    ops present only there, otherwise preferring the modified one), else the
+    story label. A move gets one Change, placed at its ``move_to``.
     """
 
     def __init__(self) -> None:
@@ -587,6 +650,7 @@ class _ChangeCollector:
         self.key, self.label = key, label
         self.last: dict[str, str | None] = {"orig": None, "mod": None}
         self.move_change: dict[int, int] = {}
+        self.in_cell = False
         waiting: list[ParaOp] = []
         for op in ops:
             if isinstance(op, TableOp):
@@ -608,17 +672,23 @@ class _ChangeCollector:
         """The original paragraph when it sits at this op's position."""
         return None if op.op == "move_to" else op.orig
 
+    def _number(self, para: Para | None) -> str | None:
+        if para is None:
+            return None
+        if para.number or self.in_cell:
+            return para.number
+        typed = _typed_number(para.text)
+        return typed.group(1) if typed else None
+
     def _track(self, op: ParaOp) -> None:
-        orig = self._orig_here(op)
-        if op.mod is not None and op.mod.number:
-            self.last["mod"] = op.mod.number
-        if orig is not None and orig.number:
-            self.last["orig"] = orig.number
+        n_mod, n_orig = self._number(op.mod), self._number(self._orig_here(op))
+        if n_mod:
+            self.last["mod"] = n_mod
+        if n_orig:
+            self.last["orig"] = n_orig
 
     def _location(self, op: ParaOp) -> str:
-        orig = self._orig_here(op)
-        number = ((op.mod.number if op.mod else None)
-                  or (orig.number if orig else None))
+        number = self._number(op.mod) or self._number(self._orig_here(op))
         if not number:
             order = ("orig", "mod") if op.mod is None else ("mod", "orig")
             number = self.last[order[0]] or self.last[order[1]]
@@ -649,6 +719,13 @@ class _ChangeCollector:
         return [cid]
 
     def _row(self, row: RowOp) -> None:
+        self.in_cell = True
+        try:
+            self._row_changes(row)
+        finally:
+            self.in_cell = False
+
+    def _row_changes(self, row: RowOp) -> None:
         paras = [p for cell in row.cells for p in cell]
         if row.op in ("equal", "modify"):
             for p in paras:
@@ -669,19 +746,68 @@ class _ChangeCollector:
 
 # Story order of the change list: body, headers, footers, notes.
 _STORY_RANK = {"body": 0, "header": 1, "footer": 2, "footnote": 3, "endnote": 4}
+_NOTE_KINDS = ("footnote", "endnote")
+
+_StoryPlan = tuple[str, str, Story | None, Story | None]  # key, label, o, m
+
+
+def _story_kind(key: str) -> str:
+    return key.split(":")[0]
+
+
+def _note_key(story: Story) -> str:
+    return "N" + "␞".join(_block_key(b)[1:] for b in story.blocks)
+
+
+def _note_plan(orig: Document, mod: Document, kind: str) -> list[_StoryPlan]:
+    """Pair the notes of one kind by content, in reference order.
+
+    Notes are aligned like paragraphs (on normalized text). A paired or
+    inserted note uses the modified document's key; a note found only in
+    the original uses "{kind}:del:{original number}" and its own label.
+    """
+    s_o = [s for k, s in orig.stories.items() if _story_kind(k) == kind]
+    s_m = [s for k, s in mod.stories.items() if _story_kind(k) == kind]
+    plan: list[_StoryPlan] = []
+    for n_o, n_m in _align(s_o, s_m, [_note_key(s) for s in s_o],
+                           [_note_key(s) for s in s_m]):
+        if n_m is not None:
+            plan.append((n_m.key, n_m.label, n_o, n_m))
+        else:
+            number = n_o.key.split(":")[1]
+            plan.append((f"{kind}:del:{number}", n_o.label, n_o, None))
+    return plan
+
+
+def _story_plan(orig: Document, mod: Document) -> list[_StoryPlan]:
+    """Stories to compare, in change-list order: body, headers, footers,
+    footnotes, endnotes. Notes pair by content; other stories by key."""
+    keys = [k for k in list(orig.stories)
+            + [k for k in mod.stories if k not in orig.stories]
+            if _story_kind(k) not in _NOTE_KINDS]
+    keys.sort(key=lambda k: _STORY_RANK.get(_story_kind(k), len(_STORY_RANK)))
+    plan: list[_StoryPlan] = []
+    for key in keys:
+        s_o, s_m = orig.stories.get(key), mod.stories.get(key)
+        plan.append((key, (s_m or s_o).label, s_o, s_m))
+    first = [p for p in plan if _STORY_RANK.get(_story_kind(p[0]), 9) <= 2]
+    rest = plan[len(first):]
+    for kind in _NOTE_KINDS:
+        first += _note_plan(orig, mod, kind)
+    return first + rest
 
 
 def compare(orig: Document, mod: Document) -> Comparison:
-    """Compare every story; a story present on one side only is all ins/del."""
-    keys = list(orig.stories) + [k for k in mod.stories if k not in orig.stories]
-    keys.sort(key=lambda k: _STORY_RANK.get(k.split(":")[0], len(_STORY_RANK)))
+    """Compare every story; a story present on one side only is all ins/del.
+
+    Footnotes and endnotes pair by content (see ``_note_plan``).
+    """
     stories: dict[str, list[Op]] = {}
     collector = _ChangeCollector()
     move_ids = count(1)
-    for key in keys:
-        s_o, s_m = orig.stories.get(key), mod.stories.get(key)
+    for key, label, s_o, s_m in _story_plan(orig, mod):
         ops = story_ops(s_o.blocks if s_o else [], s_m.blocks if s_m else [],
                         move_ids)
         stories[key] = ops
-        collector.story(key, (s_m or s_o).label, ops)
+        collector.story(key, label, ops)
     return Comparison(orig, mod, stories, collector.changes)
