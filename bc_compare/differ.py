@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import re
 from bisect import bisect_left, bisect_right
+from collections import Counter
 from collections.abc import Iterator
 from difflib import SequenceMatcher
 from itertools import count
@@ -461,20 +462,34 @@ MOVE_RATIO = 0.90
 MOVE_MIN_LEN = 20
 # Two lengths can only reach MOVE_RATIO if min/max >= this (exact bound).
 _MOVE_LEN_SHARE = MOVE_RATIO / (2 - MOVE_RATIO)
-# Work budget for exact similarity checks, in rough character-pair units
-# (quick_ratio ~ 3 per character, ratio ~ product of lengths); about 1-2 s.
-# Below it every candidate pair in the length window is checked exactly.
-# Above it (only when very many paragraphs are left over, e.g. comparing
-# unrelated documents) pairs are checked in order of shared word bigrams,
-# so likely moves are checked first, until the budget runs out; pairs with
-# under _MOVE_RANK_FLOOR of their bigrams in common are then not checked.
-_MOVE_WORK = 30_000_000
-_MOVE_RANK_FLOOR = 0.2
+# Exact similarity checks are capped at roughly this many seconds of work
+# (estimated from the per-character costs below). Pairs reach the exact
+# check only through true upper bounds of the similarity, best bound first,
+# so the cap matters only for pathological inputs (e.g. two unrelated
+# documents written in a tiny vocabulary); realistic leftovers (hundreds of
+# paragraphs per side) are all checked well within it.
+_MOVE_BUDGET_S = 2.0
+_LCS_COST_S = 0.3e-6  # per character of the original paragraph
+_RATIO_COST_S = 0.02e-6  # per character pair
+# Characters with their own slot in the coarse histogram bound.
+_COARSE_CHARS = 15
 
 
-def _bigrams(text: str) -> set[tuple[str, str]]:
-    words = text.split()
-    return set(zip(words, words[1:]))
+def _lcs_len(a: str, b: str) -> int:
+    """Length of the longest common subsequence (bit-parallel, Hyyrö).
+
+    SequenceMatcher's matches are a common subsequence, so 2*LCS/(|a|+|b|)
+    is an upper bound of ``ratio()``.
+    """
+    masks: dict[str, int] = {}
+    for k, ch in enumerate(b):
+        masks[ch] = masks.get(ch, 0) | (1 << k)
+    full = (1 << len(b)) - 1
+    v = full
+    for ch in a:
+        u = v & masks.get(ch, 0)
+        v = ((v + u) | (v - u)) & full
+    return len(b) - v.bit_count()
 
 
 def _move_candidates(ops: list[Op], kind: str, side: str
@@ -491,43 +506,58 @@ def _move_candidates(ops: list[Op], kind: str, side: str
 def _move_scores(dels: list[tuple[int, str]], ins: list[tuple[int, str]]
                  ) -> list[tuple[float, int, int]]:
     """(-ratio, op index of delete, op index of insert) for every pair with
-    character similarity >= MOVE_RATIO, within the work budget."""
+    character similarity (``SequenceMatcher.ratio``) >= MOVE_RATIO.
+
+    A pair is discarded only by true upper bounds of the ratio, cheapest
+    first: lengths, a coarse character histogram (top characters plus one
+    bucket for the rest), the full character histogram (``quick_ratio``)
+    and the longest common subsequence. Survivors are checked exactly, in
+    order of their histogram bound, within _MOVE_BUDGET_S.
+    """
+    if not dels or not ins:
+        return []
     dels = sorted(dels, key=lambda c: len(c[1]))
-    del_lens = [len(c[1]) for c in dels]
-    windows = []
-    work = 0
+    del_lens = [len(t) for _, t in dels]
+    freq = Counter(ch for _, t in dels + ins for ch in t)
+    alphabet = {ch: k for k, (ch, _) in enumerate(freq.most_common())}
+
+    def hist(text: str) -> tuple[list[int], list[int]]:
+        full = [0] * len(alphabet)
+        for ch, n in Counter(text).items():
+            full[alphabet[ch]] = n
+        coarse = full[:_COARSE_CHARS] + [sum(full[_COARSE_CHARS:])]
+        return coarse, full
+
+    h_o = [hist(t) for _, t in dels]
+    ranked: list[tuple[float, int, int]] = []
     for b, (_, t_m) in enumerate(ins):
+        c_m, f_m = hist(t_m)
         lo = bisect_left(del_lens, len(t_m) * _MOVE_LEN_SHARE)
         hi = bisect_right(del_lens, len(t_m) / _MOVE_LEN_SHARE)
-        windows.append((lo, hi))
-        work += sum(del_lens[lo:hi]) * len(t_m)
-    if work <= _MOVE_WORK:
-        pairs = [(a, b) for b, (lo, hi) in enumerate(windows)
-                 for a in range(lo, hi)]
-    else:
-        bg_o = [_bigrams(t) for _, t in dels]
-        ranked: list[tuple[float, int, int]] = []
-        for b, (lo, hi) in enumerate(windows):
-            bg_m = _bigrams(ins[b][1])
-            for a in range(lo, hi):
-                size = max(len(bg_m), len(bg_o[a])) or 1
-                share = len(bg_m & bg_o[a]) / size
-                if share >= _MOVE_RANK_FLOOR:
-                    ranked.append((-share, a, b))
-        ranked.sort()
-        pairs = [(a, b) for _, a, b in ranked]
+        for a in range(lo, hi):
+            total = del_lens[a] + len(t_m)
+            need = MOVE_RATIO * total / 2  # matching characters required
+            c_o, f_o = h_o[a]
+            if sum(map(min, c_o, c_m)) < need:
+                continue
+            matches = sum(map(min, f_o, f_m))
+            if matches >= need:
+                ranked.append((-2 * matches / total, a, b))
+    ranked.sort()
+
     scored: list[tuple[float, int, int]] = []
     sm = SequenceMatcher(None, autojunk=False)
-    work = 0
-    for a, b in pairs:
+    spent = 0.0
+    for _, a, b in ranked:
         (i, t_o), (j, t_m) = dels[a], ins[b]
-        work += 3 * (len(t_o) + len(t_m))
-        if work > _MOVE_WORK:
+        spent += _LCS_COST_S * len(t_o)
+        if spent > _MOVE_BUDGET_S:
             break
-        sm.set_seqs(t_o, t_m)
-        if sm.quick_ratio() < MOVE_RATIO:
+        total = len(t_o) + len(t_m)
+        if 2 * _lcs_len(t_o, t_m) < MOVE_RATIO * total:
             continue
-        work += len(t_o) * len(t_m)
+        spent += _RATIO_COST_S * len(t_o) * len(t_m)
+        sm.set_seqs(t_o, t_m)
         r = sm.ratio()
         if r >= MOVE_RATIO:
             scored.append((-r, i, j))
@@ -779,22 +809,25 @@ def _note_plan(orig: Document, mod: Document, kind: str) -> list[_StoryPlan]:
     return plan
 
 
+def _story_rank(key: str) -> int:
+    return _STORY_RANK.get(_story_kind(key), len(_STORY_RANK))
+
+
 def _story_plan(orig: Document, mod: Document) -> list[_StoryPlan]:
     """Stories to compare, in change-list order: body, headers, footers,
-    footnotes, endnotes. Notes pair by content; other stories by key."""
+    footnotes, endnotes, then any other story. Notes pair by content (see
+    ``_note_plan``); other stories pair by key."""
     keys = [k for k in list(orig.stories)
             + [k for k in mod.stories if k not in orig.stories]
             if _story_kind(k) not in _NOTE_KINDS]
-    keys.sort(key=lambda k: _STORY_RANK.get(_story_kind(k), len(_STORY_RANK)))
-    plan: list[_StoryPlan] = []
-    for key in keys:
-        s_o, s_m = orig.stories.get(key), mod.stories.get(key)
-        plan.append((key, (s_m or s_o).label, s_o, s_m))
-    first = [p for p in plan if _STORY_RANK.get(_story_kind(p[0]), 9) <= 2]
-    rest = plan[len(first):]
-    for kind in _NOTE_KINDS:
-        first += _note_plan(orig, mod, kind)
-    return first + rest
+    keys.sort(key=_story_rank)
+    plan = [(k, (mod.stories.get(k) or orig.stories[k]).label,
+             orig.stories.get(k), mod.stories.get(k)) for k in keys]
+    notes_rank = _STORY_RANK["footnote"]
+    before = [p for p in plan if _story_rank(p[0]) < notes_rank]
+    after = [p for p in plan if _story_rank(p[0]) > notes_rank]
+    notes = [p for kind in _NOTE_KINDS for p in _note_plan(orig, mod, kind)]
+    return before + notes + after
 
 
 def compare(orig: Document, mod: Document) -> Comparison:

@@ -543,3 +543,60 @@ def test_footnote_deleted_in_the_middle(tmp_path):
     note_changes = [c for c in cmp.changes if c.story.startswith("footnote")]
     assert [(c.story, c.kind, c.location) for c in note_changes] == [
         ("footnote:del:2", "delete", "Nota de rodapé 2")]
+
+
+def _accent_every_other_word(text):
+    swap = {"a": "á", "e": "é", "o": "ó"}
+    words = text.split(" ")
+    for k in range(0, len(words), 2):
+        w = words[k]
+        pos = next((p for p, ch in enumerate(w) if ch in swap), None)
+        if pos is not None:
+            words[k] = w[:pos] + swap[w[pos]] + w[pos + 1:]
+    return " ".join(words)
+
+
+def _random_paras(rnd, n, vocab, lo=15, hi=40):
+    return [" ".join(rnd.choice(vocab) for _ in range(rnd.randint(lo, hi)))
+            for _ in range(n)]
+
+
+def test_move_with_spread_edits_found_among_many_leftovers():
+    """Accents on every other word break all word bigrams; the move must
+    still be found with 30 unrelated deleted/inserted paragraphs per side."""
+    import random
+    from difflib import SequenceMatcher
+    from bc_compare.differ import _move_scores
+    rnd = random.Random(11)
+    vocab = ("contrato parte preco prazo multa foro servico pagamento "
+             "obrigacao rescisao vigencia clausula garantia entrega aviso"
+             ).split()
+    p = " ".join(rnd.choice(vocab) for _ in range(32))
+    p2 = _accent_every_other_word(p)
+    assert SequenceMatcher(None, p, p2, autojunk=False).ratio() > 0.9
+    for n in (5, 30, 60):
+        dels = list(enumerate(_random_paras(rnd, n, vocab, 28, 36))) + [(n, p)]
+        ins = [(100 + k, t) for k, t in
+               enumerate(_random_paras(rnd, n, vocab, 28, 36))] + [(200, p2)]
+        found = {(i, j) for _, i, j in _move_scores(dels, ins)}
+        assert (n, 200) in found
+
+
+def test_move_check_covers_200_leftovers_per_side():
+    """200 deleted and 200 inserted ~300-character paragraphs: every pair
+    is examined and the moved ones are found within the time limit."""
+    import random
+    from bc_compare.differ import _move_scores
+    rnd = random.Random(12)
+    vocab = ["".join(rnd.choice("abcdefghilmnoprstuvç") for _ in
+                     range(rnd.randint(2, 10))) for _ in range(2000)]
+    dels = list(enumerate(_random_paras(rnd, 200, vocab, 45, 60)))
+    ins = [(1000 + k, t) for k, t in
+           enumerate(_random_paras(rnd, 200, vocab, 45, 60))]
+    for k in range(0, 200, 20):  # 10 moves with spread accents
+        ins[k] = (ins[k][0], _accent_every_other_word(dels[k][1]))
+    t0 = time.perf_counter()
+    found = {(i, j) for _, i, j in _move_scores(dels, ins)}
+    assert time.perf_counter() - t0 < 5
+    for k in range(0, 200, 20):
+        assert (k, 1000 + k) in found
