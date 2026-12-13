@@ -167,3 +167,19 @@ def test_modify_with_only_inserted_words_is_insert_change(tmp_path):
     assert [(s.kind, s.text) for s in op.segments] == [
         ("equal", "Pagar em 10 dias"), ("insert", " úteis"), ("equal", ".")]
     assert [c.kind for c in cmp.changes] == ["insert"]
+
+
+def test_kept_special_run_between_edits_stays_equal():
+    ref_o, ref_m = object(), object()
+    o = _para("o:0", [Run("pagar 30", None), Run("￼", None, special=ref_o),
+                      Run(" dias", None)])
+    m = _para("m:0", [Run("pagar 45", None), Run("￼", None, special=ref_m),
+                      Run(" meses", None)])
+    segs = diff_para(o, m)
+    refs = [s for s in segs if s.text == "￼"]
+    assert len(refs) == 1
+    assert refs[0].kind == "equal" and refs[0].run is m.runs[1]
+    assert [(s.kind, s.text) for s in segs] == [
+        ("equal", "pagar "), ("delete", "30"), ("insert", "45"),
+        ("equal", "￼"), ("equal", " "), ("delete", "dias"),
+        ("insert", "meses")]

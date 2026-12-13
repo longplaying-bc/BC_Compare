@@ -26,14 +26,16 @@ def tokenize(text: str) -> list[str]:
 
 # --- Word diff ---------------------------------------------------------------
 
-def _para_tokens(para: Para) -> tuple[list[str], list[int]]:
-    """Tokens of a paragraph and their start offsets in ``para.text``.
+def _para_tokens(para: Para) -> tuple[list[str], list[int], set[int]]:
+    """Tokens of a paragraph, their start offsets in ``para.text`` and the
+    indexes of tokens that are special runs.
 
     Special runs (tab, break, footnote reference...) always form a token of
     their own, so a token never spans a special run boundary.
     """
     tokens: list[str] = []
     starts: list[int] = []
+    specials: set[int] = set()
     pos = 0
     chunk = ""
 
@@ -49,13 +51,14 @@ def _para_tokens(para: Para) -> tuple[list[str], list[int]]:
         if run.special is not None:
             flush(pos)
             if run.text:
+                specials.add(len(tokens))
                 tokens.append(run.text)
                 starts.append(pos)
         else:
             chunk += run.text
         pos += len(run.text)
     flush(pos)
-    return tokens, starts
+    return tokens, starts, specials
 
 
 def _slice(para: Para, start: int, end: int, kind: str) -> list[Segment]:
@@ -146,19 +149,24 @@ def _coalesce(ops: list[list]) -> list[list]:
     return out
 
 
-def _opcodes(t_o: list[str], t_m: list[str]) -> list[tuple[str, int, int, int, int]]:
+def _opcodes(t_o: list[str], t_m: list[str], specials_o: set[int],
+             specials_m: set[int]) -> list[tuple[str, int, int, int, int]]:
     """Token opcodes, with readable change regions.
 
     An equal stretch made only of whitespace/punctuation that sits between
     two changes is folded into them, and brackets left half inside a change
     are pulled in, so "30 (trinta)" -> "45 (quarenta e cinco)" reads as one
-    replacement instead of words around a kept "(" and ")".
+    replacement instead of words around a kept "(" and ")". Special-run
+    tokens (footnote references, tabs, breaks) are never folded: a kept
+    special run must stay equal so the writer emits it exactly once.
     """
     raw = SequenceMatcher(None, t_o, t_m, autojunk=False).get_opcodes()
     ops: list[list] = []
     for k, (tag, i1, i2, j1, j2) in enumerate(raw):
         if (tag == "equal" and 0 < k < len(raw) - 1
-                and not any(_WORD_RE.search(t) for t in t_m[j1:j2])):
+                and not any(_WORD_RE.search(t_m[j]) or j in specials_m
+                            for j in range(j1, j2))
+                and not any(i in specials_o for i in range(i1, i2))):
             tag = "replace"
         ops.append([tag, i1, i2, j1, j2])
     ops = _coalesce(ops)
@@ -177,11 +185,11 @@ def diff_para(orig: Para | None, mod: Para | None) -> list[Segment]:
     if orig.text == mod.text:
         return _whole(mod, "equal")
 
-    t_o, s_o = _para_tokens(orig)
-    t_m, s_m = _para_tokens(mod)
+    t_o, s_o, specials_o = _para_tokens(orig)
+    t_m, s_m, specials_m = _para_tokens(mod)
     bound_o, bound_m = s_o + [len(orig.text)], s_m + [len(mod.text)]
     segments: list[Segment] = []
-    for tag, i1, i2, j1, j2 in _opcodes(t_o, t_m):
+    for tag, i1, i2, j1, j2 in _opcodes(t_o, t_m, specials_o, specials_m):
         if tag == "equal":
             segments += _slice(mod, bound_m[j1], bound_m[j2], "equal")
             continue
