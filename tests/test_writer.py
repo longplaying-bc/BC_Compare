@@ -82,8 +82,14 @@ def _resolve(root: etree._Element, keep: tuple[str, str],
         if not _mark(p, drop):
             continue
         nxt = _next_block(p)
-        if nxt is None or nxt.tag != qn("w:p"):
-            continue  # Word keeps a mark it cannot merge
+        if nxt is None or nxt.tag == qn("w:sectPr"):
+            continue  # the last mark of a body or cell always stays
+        if nxt.tag != qn("w:p"):
+            # Before a table: a paragraph whose content went with its mark
+            # is removed whole; otherwise Word cannot merge it away.
+            if p.find(f".//{qn('w:r')}") is None:
+                p.getparent().remove(p)
+            continue
         ppr = nxt.find(qn("w:pPr"))
         at = 1 if ppr is not None else 0
         for child in reversed([c for c in p if c.tag != qn("w:pPr")]):
@@ -94,9 +100,13 @@ def _resolve(root: etree._Element, keep: tuple[str, str],
 
 def _para_text(p: etree._Element) -> str:
     out = []
-    for el in p.iter(qn("w:t"), qn("w:delText"), qn("w:tab"), qn("w:br"),
+    # Field codes count as text, so a lost or untracked code shows up.
+    for el in p.iter(qn("w:t"), qn("w:delText"), qn("w:instrText"),
+                     qn("w:delInstrText"), qn("w:tab"), qn("w:br"),
                      qn("w:cr")):
-        if el.tag in (qn("w:t"), qn("w:delText")):
+        if el.tag == qn("w:instrText") or el.tag == qn("w:delInstrText"):
+            out.append("{" + (el.text or "") + "}")
+        elif el.tag in (qn("w:t"), qn("w:delText")):
             out.append(el.text or "")
         elif el.tag == qn("w:tab"):
             out.append("\t")
@@ -139,6 +149,36 @@ LINK_M = LINK_O.replace("anexo um", "anexo dois")
 TABLE = ('<w:tbl><w:tblPr/><w:tblGrid><w:gridCol w:w="2000"/></w:tblGrid>'
          '<w:tr><w:tc><w:p><w:r><w:t>Célula igual</w:t></w:r></w:p></w:tc>'
          '</w:tr></w:tbl>')
+
+def _fld(code: str, result: str, rpr: str = "") -> str:
+    """A complex field (begin, code, separate, result, end) as runs."""
+    def r(inner):
+        return f"<w:r>{rpr}{inner}</w:r>"
+    return (r('<w:fldChar w:fldCharType="begin"/>')
+            + r(f'<w:instrText xml:space="preserve">{code}</w:instrText>')
+            + r('<w:fldChar w:fldCharType="separate"/>')
+            + r(f"<w:t>{result}</w:t>")
+            + r('<w:fldChar w:fldCharType="end"/>'))
+
+
+def _txt(text: str) -> str:
+    return f'<w:r><w:t xml:space="preserve">{text}</w:t></w:r>'
+
+
+PAGE_P = f"<w:p>{_txt('Página ')}{_fld(' PAGE ', '1')}{_txt(' do contrato')}</w:p>"
+REF = _fld(r" REF _Ref5 \h ", "Cláusula 5")
+REF_P = f"<w:p>{_txt('Conforme a ')}{REF}{_txt(' acima, o prazo é de 30 dias.')}</w:p>"
+REF_P2 = REF_P.replace("30 dias", "45 dias")
+REF_PLAIN = f"<w:p>{_txt('Conforme a cláusula acima, o prazo é de 30 dias.')}</w:p>"
+# Field begin and its code in one w:r, inside a modified paragraph.
+SHARED_O = ('<w:p><w:r><w:t xml:space="preserve">Valor total </w:t>'
+            '<w:fldChar w:fldCharType="begin"/><w:instrText xml:space="preserve">'
+            ' MERGEFIELD Valor </w:instrText></w:r><w:r><w:fldChar '
+            'w:fldCharType="separate"/><w:t>R$ 10</w:t><w:fldChar '
+            'w:fldCharType="end"/></w:r>' + _txt(" por mês corrido.") + "</w:p>")
+SHARED_M = SHARED_O.replace("Valor total ", "Valor global ").replace(
+    "por mês corrido", "por mês útil")
+
 BOLD_O = {"runs": [("O valor é ", None), ("importante", {"b": True}),
                    (" e antigo.", None)]}
 BOLD_M = {"runs": [("O valor é ", None), ("importante", {"b": True}),
@@ -161,6 +201,14 @@ PAIRS = {
                    ["Novo começo do texto igual com final",
                     "Texto todo removido"]),
     "around_table": ([A, B, TABLE, C], [A, TABLE, X, C]),
+    "lead_del_table": ([B, TABLE, C], [TABLE, C]),
+    "lead_ins_table": ([TABLE, C], [X, TABLE, C]),
+    "field_insert": ([A], [A, PAGE_P]),
+    "field_delete": ([A, REF_P, C], [A, C]),
+    "field_modify_result": ([A, REF_P], [A, REF_P2]),
+    "field_added_in_para": ([REF_PLAIN, C], [REF_P, C]),
+    "field_removed_in_para": ([REF_P, C], [REF_PLAIN, C]),
+    "field_shared_run": ([SHARED_O, A], [SHARED_M, A]),
 }
 
 
@@ -187,9 +235,9 @@ def test_reject_all_equals_original(tmp_path, case):
 
 
 def test_helpers_read_plain_documents(tmp_path):
-    m = make_docx(tmp_path / "m.docx", [A, TAB_O, "", B])
+    m = make_docx(tmp_path / "m.docx", [A, TAB_O, "", B, PAGE_P])
     assert accepted_text(m) == rejected_text(m) == [
-        A, "Prazo\t30 dias corridos", "", B]
+        A, "Prazo\t30 dias corridos", "", B, "Página { PAGE }1 do contrato"]
 
 
 def test_write_redline_returns_path_and_marks_changes(tmp_path):
@@ -350,3 +398,35 @@ def test_deleted_references_to_original_parts_are_dropped(tmp_path):
     assert not any(a.tag == qn("w:del") for a in refs[0].iterancestors())
     assert rejected_text(out) == accepted_text(o)
     assert accepted_text(out) == accepted_text(m)
+
+
+def _style(style: str, text: str, num: bool = False) -> str:
+    numpr = ('<w:numPr><w:ilvl w:val="0"/><w:numId w:val="7"/></w:numPr>'
+             if num else "")
+    return (f'<w:p><w:pPr><w:pStyle w:val="{style}"/>{numpr}</w:pPr>'
+            f"{_txt(text)}</w:p>")
+
+
+@pytest.mark.parametrize("orig,mod", [
+    ([_style("Heading1", A), _style("ListNum", B, num=True),
+      _style("Sig", D)], [_style("Heading1", A)]),
+    ([_style("Heading1", A), _style("Sig", B, num=True), TABLE, C],
+     [_style("Heading1", A), TABLE, C]),
+    ([_style("Heading1", A), _style("Sig", B, num=True)],
+     [_style("Heading1", A), _style("Body", X)]),
+])
+def test_accept_all_keeps_modified_paragraph_properties(tmp_path, orig, mod):
+    o, m, out = _redline(tmp_path, orig, mod)
+    assert accepted_text(out) == accepted_text(m)
+
+    def props(root):
+        out = []
+        for p in root.find(qn("w:body")).iter(qn("w:p")):
+            style = p.find(f"{qn('w:pPr')}/{qn('w:pStyle')}")
+            out.append((None if style is None else style.get(qn("w:val")),
+                        p.find(f"{qn('w:pPr')}/{qn('w:numPr')}") is not None))
+        return out
+
+    accepted = _resolve(read_back(out), ("w:ins", "w:moveTo"),
+                        ("w:del", "w:moveFrom"))
+    assert props(accepted) == props(read_back(m))
