@@ -1,6 +1,7 @@
 """Read a .docx into the model. Existing revisions are read as accepted."""
 from __future__ import annotations
 
+import zipfile
 from pathlib import Path
 
 from lxml import etree
@@ -29,6 +30,11 @@ _TOKEN_TAGS[qn("w:ptab")] = "\t"
 _ALT_CONTENT = "{http://schemas.openxmlformats.org/markup-compatibility/2006}AlternateContent"
 
 _PARSER = etree.XMLParser(resolve_entities=False, no_network=True)
+
+# What read_docx raises on unreadable input: missing/unreadable file, bad zip,
+# missing word/document.xml (KeyError), malformed XML, or a missing w:body.
+READ_ERRORS = (OSError, zipfile.BadZipFile, KeyError, etree.XMLSyntaxError,
+               AttributeError)
 
 
 def _run_tokens(r: etree._Element) -> list[Run]:

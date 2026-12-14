@@ -3,19 +3,11 @@ from __future__ import annotations
 
 import argparse
 import sys
-import zipfile
 from pathlib import Path
 
-from lxml import etree
-
 from bc_compare.differ import compare
-from bc_compare.docx_reader import read_docx
+from bc_compare.docx_reader import READ_ERRORS, read_docx
 from bc_compare.redline_writer import write_redline
-
-# What read_docx raises on unreadable input: missing/unreadable file, bad zip,
-# missing word/document.xml (KeyError), malformed XML, or a missing w:body.
-_READ_ERRORS = (OSError, zipfile.BadZipFile, KeyError, etree.XMLSyntaxError,
-                AttributeError)
 
 
 def _parser() -> argparse.ArgumentParser:
@@ -46,7 +38,7 @@ def main(argv: list[str] | None = None) -> int:
                         ("modificado", args.modificado)):
         try:
             docs.append(read_docx(path))
-        except _READ_ERRORS as exc:
+        except READ_ERRORS as exc:
             print(f"Erro: não foi possível ler o documento {label} "
                   f"'{Path(path).name}': {exc}", file=sys.stderr)
             return 2
