@@ -354,6 +354,11 @@ PAIRS = {
                    [num(A), num(X, 1), num(B, 1), num(D)], NUM),
     "num_lost": ([num(A), num(B), C], [num(A), B, C], NUM),
     "num_gained": ([A, B, C], [A, num(B), C], NUM),
+    "typed_renumber_edits": (
+        ["14. Prazo", "14.1. Os pagamentos serão mensais, sem multa.",
+         "14.2. Fica eleito o foro."],
+        ["14. Garantias", "15. Prazo",
+         "15.1. Os pagamentos serão mensais.", "15.2. Fica eleito o foro."]),
     # Tables.
     "table_row_insert": ([A, _table(R1, R2, R3), C],
                          [A, _table(R1, R2, RX, R3), C]),

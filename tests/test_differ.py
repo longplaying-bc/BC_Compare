@@ -299,7 +299,71 @@ def test_typed_number_with_text_change_is_modify(tmp_path):
     cmp = _cmp(tmp_path, ["14. Prazo de vigência"], ["15. Prazo de validade"])
     op = cmp.stories["body"][0]
     assert op.op == "modify"
-    assert [c.kind for c in cmp.changes] == ["replace"]
+    assert [(c.kind, c.old_text, c.new_text) for c in cmp.changes][0] == (
+        "renumber", "14.", "15.")
+    assert [c.kind for c in cmp.changes] == ["renumber", "replace"]
+
+
+def _segs(op):
+    return [(s.kind, s.text) for s in op.segments]
+
+
+def test_typed_label_is_one_segment(tmp_path):
+    cmp = _cmp(tmp_path, ["14.1. Os pagamentos serão mensais."],
+               ["15.1. Os pagamentos serão quinzenais."])
+    op = cmp.stories["body"][0]
+    assert _segs(op) == [
+        ("delete", "14.1."), ("insert", "15.1."),
+        ("equal", " Os pagamentos serão "), ("delete", "mensais"),
+        ("insert", "quinzenais"), ("equal", ".")]
+    # Pure renumber: still a renumber op, label as one delete + one insert.
+    cmp = _cmp(tmp_path, ["16.2. Fica eleito o foro."],
+               ["17.1. Fica eleito o foro."])
+    op = cmp.stories["body"][0]
+    assert op.op == "renumber"
+    assert _segs(op)[:2] == [("delete", "16.2."), ("insert", "17.1.")]
+
+
+def test_typed_labels_not_split_in_table_cells(tmp_path):
+    t = lambda a: _tbl([a])
+    cmp = _cmp(tmp_path, [t("14.1 metros quadrados")], [t("15.1 metros quadrados")])
+    para = cmp.stories["body"][0].rows[0].cells[0][0]
+    assert ("delete", "14.1") not in _segs(para)
+
+
+def test_renumbered_clause_with_deletion_reports_both(tmp_path):
+    cmp = _cmp(tmp_path,
+               ["14.3. Em caso de atraso, incidirá multa, sem prejuízo de perdas."],
+               ["15.3. Em caso de atraso, incidirá multa."])
+    op = cmp.stories["body"][0]
+    kinds = [(c.kind, c.old_text, c.new_text) for c in cmp.changes]
+    assert kinds[0] == ("renumber", "14.3.", "15.3.")
+    assert kinds[1][0] == "delete"
+    assert "sem prejuízo" in kinds[1][1]
+    # The text change comes first in change_ids (render marks with it).
+    assert op.change_ids == [cmp.changes[1].id, cmp.changes[0].id]
+    assert {c.uid for c in cmp.changes} == {"m:body:0"}
+
+
+def test_renumbered_clause_with_insertion(tmp_path):
+    cmp = _cmp(tmp_path, ["15.1. A CONTRATADA executará os serviços."],
+               ["16.1. A CONTRATADA executará os serviços e a obra."])
+    assert [c.kind for c in cmp.changes] == ["renumber", "insert"]
+
+
+def test_auto_renumber_with_text_edit(tmp_path):
+    numbering = NUMBERING.format(start=13)
+    orig = [_num("Objeto do contrato"), _num("Prazo de vigência do contrato")]
+    mod = [_num("Objeto do contrato"), _num("Garantias exigidas da contratada"),
+           _num("Prazo de validade do contrato")]
+    cmp = _cmp(tmp_path, orig, mod, numbering=numbering)
+    op = cmp.stories["body"][2]
+    assert op.op == "modify"
+    assert (op.old_number, op.new_number) == ("14.", "15.")
+    assert [(c.kind, c.old_text, c.new_text) for c in cmp.changes
+            if c.uid == "m:body:2"][0] == ("renumber", "14.", "15.")
+    assert sorted(c.kind for c in cmp.changes) == [
+        "insert", "renumber", "replace"]
 
 
 def test_table_row_inserted(tmp_path):

@@ -184,8 +184,55 @@ def _opcodes(t_o: list[str], t_m: list[str], specials_o: set[int],
     return [tuple(op) for op in _coalesce(ops)]
 
 
-def diff_para(orig: Para | None, mod: Para | None) -> list[Segment]:
-    """Word-level diff of two paragraphs as slices of their source runs."""
+def _diff_tokens(orig: Para, mod: Para, tk_o, tk_m, i_lo: int, i_hi: int,
+                 j_lo: int, j_hi: int) -> list[Segment]:
+    """Word diff of the token ranges [i_lo, i_hi) of ``orig`` and
+    [j_lo, j_hi) of ``mod`` (``tk_*``: ``_para_tokens`` results)."""
+    t_o, s_o, sp_o = tk_o
+    t_m, s_m, sp_m = tk_m
+    bound_o, bound_m = s_o + [len(orig.text)], s_m + [len(mod.text)]
+    segments: list[Segment] = []
+    ops = _opcodes(t_o[i_lo:i_hi], t_m[j_lo:j_hi],
+                   {i - i_lo for i in sp_o if i_lo <= i < i_hi},
+                   {j - j_lo for j in sp_m if j_lo <= j < j_hi})
+    for tag, i1, i2, j1, j2 in ops:
+        i1, i2, j1, j2 = i1 + i_lo, i2 + i_lo, j1 + j_lo, j2 + j_lo
+        if tag == "equal":
+            segments += _slice(mod, bound_m[j1], bound_m[j2], "equal")
+            continue
+        if i2 > i1:
+            segments += _slice(orig, bound_o[i1], bound_o[i2], "delete")
+        if j2 > j1:
+            segments += _slice(mod, bound_m[j1], bound_m[j2], "insert")
+    return segments
+
+
+def _token_at(starts: list[int], length: int, offset: int) -> int | None:
+    """Index of the token starting at ``offset`` (len(starts) at the end)."""
+    if offset == length:
+        return len(starts)
+    k = bisect_left(starts, offset)
+    return k if k < len(starts) and starts[k] == offset else None
+
+
+def typed_labels(orig: Para, mod: Para
+                 ) -> tuple[re.Match, re.Match] | None:
+    """The typed leading clause numbers of a pair when both have one and
+    they differ ("14.1." / "15.1.")."""
+    ma, mb = _typed_number(orig.text), _typed_number(mod.text)
+    if ma and mb and ma.group(1) != mb.group(1):
+        return ma, mb
+    return None
+
+
+def diff_para(orig: Para | None, mod: Para | None, *,
+              typed_numbers: bool = False) -> list[Segment]:
+    """Word-level diff of two paragraphs as slices of their source runs.
+
+    With ``typed_numbers``, differing typed clause numbers are one deleted
+    and one inserted label ("14.1." -> "15.1."), never a diff of their
+    digits; the rest of the paragraph is diffed on its own.
+    """
     if orig is None and mod is None:
         return []
     if orig is None:
@@ -195,19 +242,23 @@ def diff_para(orig: Para | None, mod: Para | None) -> list[Segment]:
     if orig.text == mod.text:
         return _whole(mod, "equal")
 
-    t_o, s_o, specials_o = _para_tokens(orig)
-    t_m, s_m, specials_m = _para_tokens(mod)
-    bound_o, bound_m = s_o + [len(orig.text)], s_m + [len(mod.text)]
-    segments: list[Segment] = []
-    for tag, i1, i2, j1, j2 in _opcodes(t_o, t_m, specials_o, specials_m):
-        if tag == "equal":
-            segments += _slice(mod, bound_m[j1], bound_m[j2], "equal")
-            continue
-        if i2 > i1:
-            segments += _slice(orig, bound_o[i1], bound_o[i2], "delete")
-        if j2 > j1:
-            segments += _slice(mod, bound_m[j1], bound_m[j2], "insert")
-    return _merge(segments)
+    tk_o, tk_m = _para_tokens(orig), _para_tokens(mod)
+    n_o, n_m = len(tk_o[0]), len(tk_m[0])
+    labels = typed_labels(orig, mod) if typed_numbers else None
+    if labels is not None:
+        ma, mb = labels
+        cut = [_token_at(tk_o[1], len(orig.text), ma.start(1)),
+               _token_at(tk_o[1], len(orig.text), ma.end(1)),
+               _token_at(tk_m[1], len(mod.text), mb.start(1)),
+               _token_at(tk_m[1], len(mod.text), mb.end(1))]
+        if None not in cut:
+            a1, a2, b1, b2 = cut
+            return _merge(
+                _diff_tokens(orig, mod, tk_o, tk_m, 0, a1, 0, b1)
+                + _slice(orig, ma.start(1), ma.end(1), "delete")
+                + _slice(mod, mb.start(1), mb.end(1), "insert")
+                + _diff_tokens(orig, mod, tk_o, tk_m, a2, n_o, b2, n_m))
+    return _merge(_diff_tokens(orig, mod, tk_o, tk_m, 0, n_o, 0, n_m))
 
 
 # --- Block alignment ---------------------------------------------------------
@@ -385,7 +436,7 @@ def para_op(orig: Para | None, mod: Para | None, *,
     amounts) whose texts differ only in a typed leading number, is a
     ``renumber``.
     """
-    segments = diff_para(orig, mod)
+    segments = diff_para(orig, mod, typed_numbers=typed_numbers)
     if orig is None:
         return ParaOp("insert", orig, mod, segments)
     if mod is None:
@@ -399,7 +450,41 @@ def para_op(orig: Para | None, mod: Para | None, *,
     if typed is not None:
         return ParaOp("renumber", orig, mod, segments,
                       old_number=typed[0], new_number=typed[1])
-    return ParaOp("modify", orig, mod, segments)
+    # A text edit in a renumbered clause keeps its number change too.
+    labels = typed_labels(orig, mod) if typed_numbers else None
+    if labels is not None:
+        old, new = labels[0].group(1), labels[1].group(1)
+    elif orig.number != mod.number:
+        old, new = orig.number, mod.number
+    else:
+        old = new = None
+    return ParaOp("modify", orig, mod, segments, old_number=old,
+                  new_number=new)
+
+
+def label_segments(op: ParaOp) -> set[int]:
+    """Indexes of the segments of a ``modify`` op that only change its
+    typed clause number (see ``diff_para``), so a renumbered clause with a
+    text edit reports the two separately."""
+    if op.op != "modify" or op.orig is None or op.mod is None:
+        return set()
+    labels = typed_labels(op.orig, op.mod)
+    if labels is None or (op.old_number, op.new_number) != (
+            labels[0].group(1), labels[1].group(1)):
+        return set()
+    end_o, end_m = labels[0].end(1), labels[1].end(1)
+    out: set[int] = set()
+    p_o = p_m = 0
+    for k, s in enumerate(op.segments):
+        if s.kind == "delete" and p_o < end_o:
+            out.add(k)
+        elif s.kind == "insert" and p_m < end_m:
+            out.add(k)
+        if s.kind != "insert":
+            p_o += len(s.text)
+        if s.kind != "delete":
+            p_m += len(s.text)
+    return out
 
 
 def _row_one_side(row: Row, side: str) -> RowOp:
@@ -603,7 +688,8 @@ def _detect_moves(ops: list[Op], move_ids: Iterator[int]) -> None:
         mid = next(move_ids)
         ops[i] = ParaOp("move_from", p_o, None, _whole(p_o, "delete"),
                         move_id=mid)
-        ops[j] = ParaOp("move_to", p_o, p_m, diff_para(p_o, p_m), move_id=mid)
+        ops[j] = ParaOp("move_to", p_o, p_m,
+                        diff_para(p_o, p_m, typed_numbers=True), move_id=mid)
 
 
 def story_ops(orig: list[Block], mod: list[Block],
@@ -640,15 +726,18 @@ def _snippet(text: str, start: int = 0) -> str:
     return _clean(head + text[lo:lo + room - 1] + "…")
 
 
-def _first_change(segments: list[Segment]) -> tuple[int, int]:
-    """Offsets of the first changed segment in the original and modified
-    paragraph texts."""
+def _first_change(segments: list[Segment], skip: set[int] = frozenset()
+                  ) -> tuple[int, int]:
+    """Offsets of the first changed segment (not in ``skip``) in the
+    original and modified paragraph texts."""
     p_o = p_m = 0
-    for s in segments:
-        if s.kind != "equal":
+    for k, s in enumerate(segments):
+        if s.kind != "equal" and k not in skip:
             return p_o, p_m
-        p_o += len(s.text)
-        p_m += len(s.text)
+        if s.kind != "insert":
+            p_o += len(s.text)
+        if s.kind != "delete":
+            p_m += len(s.text)
     return 0, 0
 
 
@@ -656,16 +745,20 @@ def _is_blank(op: ParaOp) -> bool:
     return not any((p.text.strip() if p else "") for p in (op.orig, op.mod))
 
 
-def _change_kind(op: ParaOp) -> str:
+def _change_kind(op: ParaOp) -> str | None:
+    """Kind of the op's text change; None when only its number changed.
+    Typed clause-number segments (``label_segments``) do not count."""
     if op.op in ("insert", "delete", "renumber"):
         return op.op
     if op.op in ("move_from", "move_to"):
         return "move"
-    has_ins = any(s.kind == "insert" for s in op.segments)
-    has_del = any(s.kind == "delete" for s in op.segments)
-    if has_ins and has_del:
+    labels = label_segments(op)
+    kinds = {s.kind for k, s in enumerate(op.segments) if k not in labels}
+    if "insert" in kinds and "delete" in kinds:
         return "replace"
-    return "insert" if has_ins else "delete"
+    if "insert" in kinds:
+        return "insert"
+    return "delete" if "delete" in kinds else None
 
 
 class _ChangeCollector:
@@ -744,15 +837,28 @@ class _ChangeCollector:
         kind = _change_kind(op)
         if kind == "renumber":
             cid = self._add(kind, op, op.old_number or "", op.new_number or "")
-        else:
-            s_o, s_m = _first_change(op.segments)
+            op.change_ids.append(cid)
+            return [cid]
+        # A modified clause whose number also changed: a "renumber" change
+        # (listed first, at the label) and the text change, same anchor.
+        # change_ids holds the text change first (see render._body).
+        renumber = None
+        if op.op == "modify" and op.old_number != op.new_number:
+            renumber = self._add("renumber", op, op.old_number or "",
+                                 op.new_number or "")
+        ids = []
+        if kind is not None:
+            s_o, s_m = _first_change(op.segments, label_segments(op))
             cid = self._add(kind, op,
                             _snippet(op.orig.text, s_o) if op.orig else "",
                             _snippet(op.mod.text, s_m) if op.mod else "")
             if op.op == "move_to":
                 self.move_change[op.move_id] = cid
-        op.change_ids.append(cid)
-        return [cid]
+            ids.append(cid)
+        if renumber is not None:
+            ids.append(renumber)
+        op.change_ids += ids
+        return ids
 
     def _row(self, row: RowOp) -> None:
         self.in_cell = True
