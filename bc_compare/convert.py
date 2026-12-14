@@ -52,6 +52,18 @@ def _is_windows() -> bool:
     return sys.platform == "win32"
 
 
+def _decode(data: bytes | str | None) -> str:
+    """Console output as text; never raises on undecodable bytes."""
+    if data is None:
+        return ""
+    if isinstance(data, str):
+        return data
+    try:  # PowerShell writes in the console (OEM) code page on Windows
+        return data.decode("oem" if _is_windows() else "utf-8", errors="replace")
+    except LookupError:  # "oem" exists only on Windows
+        return data.decode("utf-8", errors="replace")
+
+
 def ensure_docx(path: Path, workdir: Path, *, runner=subprocess.run, timeout: int = 180) -> Path:
     path = Path(path)
     ext = path.suffix.lower()
@@ -70,7 +82,9 @@ def ensure_docx(path: Path, workdir: Path, *, runner=subprocess.run, timeout: in
     cmd = ["powershell", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
            "-Command", _SCRIPT]
     try:
-        proc = runner(cmd, env=env, capture_output=True, text=True, timeout=timeout)
+        # CREATE_NO_WINDOW: no console flash from the windowed app.
+        proc = runner(cmd, env=env, capture_output=True, timeout=timeout,
+                      creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
     except subprocess.TimeoutExpired:
         raise ConversionError(
             f"A conversão de {path.name} demorou demais e foi cancelada. "
@@ -80,7 +94,7 @@ def ensure_docx(path: Path, workdir: Path, *, runner=subprocess.run, timeout: in
         raise ConversionError(WORD_REQUIRED) from None
 
     if proc.returncode != 0:
-        err = (proc.stderr or "") + (proc.stdout or "")
+        err = _decode(proc.stderr) + _decode(proc.stdout)
         if "80040154" in err or "REGDB_E_CLASSNOTREG" in err:
             raise ConversionError(WORD_REQUIRED)
         detail = err.strip() or f"código {proc.returncode}"

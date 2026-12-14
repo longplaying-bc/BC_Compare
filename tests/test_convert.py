@@ -91,3 +91,26 @@ def test_missing_output_file(tmp_path):
         return SimpleNamespace(returncode=0, stdout="", stderr="")
     with pytest.raises(ConversionError, match="não gerou"):
         ensure_docx(tmp_path / "a.doc", tmp_path, runner=run)
+
+
+def test_runner_hides_console_window(tmp_path):
+    calls = []
+    ensure_docx(tmp_path / "a.doc", tmp_path, runner=ok_runner(calls))
+    _, kw = calls[0]
+    assert kw["creationflags"] == getattr(subprocess, "CREATE_NO_WINDOW", 0)
+
+
+def test_undecodable_stderr_is_replaced_not_raised(tmp_path):
+    def run(cmd, **kw):
+        return SimpleNamespace(returncode=1, stdout=b"",
+                               stderr="Arquivo inválido".encode("cp850") + b"\xff\xfe")
+    with pytest.raises(ConversionError, match="Arquivo inv"):
+        ensure_docx(tmp_path / "a.doc", tmp_path, runner=run)
+
+
+def test_bytes_stderr_word_missing(tmp_path):
+    def run(cmd, **kw):
+        return SimpleNamespace(returncode=1, stdout=None,
+                               stderr=b"COM class factory ... 80040154")
+    with pytest.raises(ConversionError, match=WORD_MSG):
+        ensure_docx(tmp_path / "a.doc", tmp_path, runner=run)
