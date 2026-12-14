@@ -19,7 +19,8 @@ from .model import Comparison, ParaOp, RowOp, Story, TableOp
 from .redline_writer import redline_text
 
 _SPECIAL = re.compile("([\t\n￼])")
-_NO_COMMENTS = ("header", "footer")  # Word has no comments in these
+# Word has comments only in these stories (not in headers/footers).
+_COMMENTABLE = ("body", "footnote", "endnote")
 
 
 def _esc(value: str) -> str:
@@ -142,9 +143,21 @@ def _table(op: TableOp, view: str, keep: bool) -> str:
 
 # --- stories ------------------------------------------------------------------
 
-def _story_label(cmp: Comparison, key: str) -> str:
+def _orig_story_key(ops) -> str | None:
+    """Key of the original document's story the ops come from (a paired
+    note may sit under the modified note's key), from the uid of the first
+    original block: "{story key}:{index}"."""
+    for op in ops:
+        if op.orig is not None:
+            return op.orig.uid.rsplit(":", 1)[0]
+    return None
+
+
+def _story_label(cmp: Comparison, key: str, view: str) -> str:
     story: Story | None = None
-    if ":del:" not in key:
+    if view == "original":
+        story = cmp.original.stories.get(_orig_story_key(cmp.stories[key]))
+    if story is None and ":del:" not in key:
         story = cmp.modified.stories.get(key)
     story = story or cmp.original.stories.get(key)
     return story.label if story else key
@@ -158,10 +171,10 @@ def _section(cmp: Comparison, key: str, view: str, keep: bool) -> str:
     if not blocks:
         return ""
     kind = key.split(":")[0]
-    commentable = ' data-commentable="true"' if kind not in _NO_COMMENTS else ""
+    commentable = ' data-commentable="true"' if kind in _COMMENTABLE else ""
     hidden = " hidden" if key == "body" else ""
     return (f'<section class="story" data-story="{_esc(key)}"{commentable}>'
-            f'<h3{hidden}>{_esc(_story_label(cmp, key))}</h3>{blocks}</section>')
+            f'<h3{hidden}>{_esc(_story_label(cmp, key, view))}</h3>{blocks}</section>')
 
 
 def render_views(cmp: Comparison, *, keep_auto_numbering: bool = False

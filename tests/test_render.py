@@ -198,3 +198,36 @@ def test_summary_and_changes_json(tmp_path):
     assert summary(_cmp(tmp_path, [A], [A])) == {
         "insert": 0, "delete": 0, "replace": 0, "move": 0, "renumber": 0,
         "total": 0}
+
+
+def _labels(markup):
+    return {s.get("data-story"): s.xpath("./h3")[0].text
+            for s in _frag(markup).xpath("//section")}
+
+
+def test_original_pane_shows_original_note_numbers(tmp_path):
+    # A note inserted before the others renumbers them: the paired note is
+    # "Nota de rodapé 2" in the modified document but 1 in the original.
+    first = "Nota sobre o reajuste anual pelo IPCA acumulado."
+    new = "Nota nova sobre a confidencialidade das informações."
+    ref = lambda text, nid: (f'<w:p><w:r><w:t>{text}</w:t></w:r><w:r>'
+                             f'<w:footnoteReference w:id="{nid}"/></w:r></w:p>')
+    o = read_docx(make_docx(tmp_path / "o.docx", [A, ref(B, 1)],
+                            footnotes={1: [first]}))
+    m = read_docx(make_docx(tmp_path / "m.docx", [ref(A, 1), ref(B, 2)],
+                            footnotes={1: [new], 2: [first]}))
+    views = render_views(compare(o, m))
+    assert _labels(views["original"]) == {
+        "body": "Corpo", "footnote:2": "Nota de rodapé 1"}
+    assert _labels(views["modified"])["footnote:2"] == "Nota de rodapé 2"
+    assert _labels(views["redline"])["footnote:2"] == "Nota de rodapé 2"
+    assert _labels(views["redline"])["footnote:1"] == "Nota de rodapé 1"
+
+
+def test_commentable_is_an_allow_list(tmp_path):
+    cmp = _cmp(tmp_path, [A], [A + " Mais."])
+    cmp.stories["comments:1"] = cmp.stories["body"]  # an unknown story kind
+    for view in render_views(cmp).values():
+        sections = {s.get("data-story"): s.get("data-commentable")
+                    for s in _frag(view).xpath("//section")}
+        assert sections == {"body": "true", "comments:1": None}
