@@ -263,3 +263,18 @@ def test_app_imports_without_webview():
     # R3: pywebview is imported lazily, so the API works without it.
     src = Path(app.__file__).read_text(encoding="utf-8")
     assert "\nimport webview" not in src and "\nfrom webview" not in src
+
+
+def test_exportar_internal_error_is_wrapped(tmp_path, docs, monkeypatch):
+    api = Api()
+    _comment_target(api, docs)
+    monkeypatch.setattr(api, "_save_dialog",
+                        lambda name, d: str(tmp_path / "r.docx"))
+
+    def boom(*a, **k):
+        raise ValueError("runs of body:3 do not match its XML")
+    monkeypatch.setattr(app, "write_redline", boom)
+    res = api.exportar("x", False, [])
+    assert res["ok"] is False
+    assert res["erro"] == ("Não foi possível gerar o redline. Detalhe "
+                           "técnico: runs of body:3 do not match its XML")

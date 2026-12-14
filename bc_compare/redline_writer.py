@@ -92,6 +92,12 @@ _PPR_ORDER = [qn(f"w:{t}") for t in (
     "textboxTightWrap", "outlineLvl", "divId", "cnfStyle", "rPr", "sectPr",
     "pPrChange")]
 
+
+class CommentError(ValueError):
+    """A user comment that cannot be placed; the message is pt-BR and can
+    be shown as is. Other ValueErrors are internal."""
+
+
 # --- Revision ids and attributes ----------------------------------------------
 
 class Revisions:
@@ -745,7 +751,7 @@ class ParagraphWriter:
         """Mark ``comment``'s range in the written paragraph ``p``."""
         units = self._units(p)
         if sum(n for _, n in units) != len(redline_text(op)):
-            raise ValueError("Não foi possível ancorar o comentário no "
+            raise CommentError("Não foi possível ancorar o comentário no "
                              "parágrafo.")
         pos = 0
         start_run = None
@@ -766,7 +772,7 @@ class ParagraphWriter:
                 break
             pos += n
         if start_run is None or end_run is None:
-            raise ValueError("Comentário fora do texto do parágrafo.")
+            raise CommentError("Comentário fora do texto do parágrafo.")
         cid = str(out_id)
         start = etree.Element(qn("w:commentRangeStart"))
         start.set(qn("w:id"), cid)
@@ -1316,12 +1322,12 @@ def _plan_comments(cmp: Comparison, comments: Sequence[Comment],
     for c in comments:
         found = anchors.get(c.uid)
         if found is None:
-            raise ValueError(_OUT_OF_TEXT)
+            raise CommentError(_OUT_OF_TEXT)
         op, placeable = found
         if not 0 <= c.start < c.end <= len(redline_text(op)):
-            raise ValueError(_OUT_OF_TEXT)
+            raise CommentError(_OUT_OF_TEXT)
         if not placeable:
-            raise ValueError("Não é possível comentar este trecho: ele não "
+            raise CommentError("Não é possível comentar este trecho: ele não "
                              "existe no documento gerado.")
         out_id = c.id
         if out_id in used or out_id < 0:

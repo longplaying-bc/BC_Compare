@@ -20,7 +20,7 @@ from .convert import ConversionError, ensure_docx
 from .differ import compare
 from .docx_reader import READ_ERRORS, read_docx
 from .model import Comment, Comparison, Document
-from .redline_writer import write_redline
+from .redline_writer import CommentError, write_redline
 from .render import changes_json, render_views, summary
 
 DEFAULT_AUTHOR = "BC Compare"
@@ -159,13 +159,14 @@ class Api:
                           author=(autor or "").strip() or DEFAULT_AUTHOR,
                           keep_auto_numbering=bool(manter_numeracao),
                           comments=comments)
-        except ValueError as exc:
+        except CommentError as exc:  # pt-BR, about the user's comments
             return _error(str(exc))
         except OSError:
             return _error(f'Não foi possível salvar "{out.name}". Se ele estiver '
                           "aberto no Word, feche-o e tente de novo.")
-        except Exception as exc:  # noqa: BLE001
-            return _error(f"Erro inesperado ao exportar: {exc}")
+        except Exception as exc:  # noqa: BLE001 - internal; never raw
+            return _error("Não foi possível gerar o redline. Detalhe técnico: "
+                          f"{exc}")
         return {"ok": True, "caminho": str(out)}
 
     def recentes(self) -> list[dict]:
