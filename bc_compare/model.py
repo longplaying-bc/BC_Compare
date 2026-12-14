@@ -132,3 +132,19 @@ class Comparison:
     modified: Document
     stories: dict[str, list[Op]]
     changes: list[Change]
+
+
+@dataclass
+class Comment:
+    """A user comment on one paragraph of the redline.
+
+    ``uid`` is the anchor uid of the paragraph's ``ParaOp`` (``Change.uid``
+    semantics); ``start``/``end`` are character offsets into the paragraph's
+    redline text (``redline_writer.redline_text``). ``text`` may hold several
+    lines separated by "\\n".
+    """
+    id: int
+    uid: str
+    start: int
+    end: int
+    text: str

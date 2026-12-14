@@ -87,7 +87,9 @@ def _resolve(root: etree._Element, keep: tuple[str, str],
         if nxt.tag != qn("w:p"):
             # Before a table: a paragraph whose content went with its mark
             # is removed whole; otherwise Word cannot merge it away.
-            if p.find(f".//{qn('w:r')}") is None:
+            # (a run holding only a comment reference is no content)
+            if all(r.find(qn("w:commentReference")) is not None
+                   for r in p.iter(qn("w:r"))):
                 p.getparent().remove(p)
             continue
         ppr = nxt.find(qn("w:pPr"))

@@ -21,7 +21,8 @@ from pathlib import Path
 from lxml import etree
 
 from .docx_reader import _ALT_CONTENT, _TOKEN_TAGS, _WRAPPERS
-from .model import Comparison, Document, Para, ParaOp, RowOp, Segment, TableOp
+from .model import (Comment, Comparison, Document, Para, ParaOp, RowOp,
+                    Segment, TableOp)
 from .numbering import NumberingResolver
 from .ooxml import CONTENT_TYPES, NS, qn, save_package
 
@@ -427,6 +428,33 @@ def _replace_numpr(p: etree._Element, level_ppr: etree._Element | None,
         _put_ppr(ppr, numpr)
 
 
+# Elements a written paragraph's runs can sit in.
+_RUN_CONTAINERS = _WRAPPERS | {qn("w:del"), qn("w:moveFrom")}
+
+
+def _walk_runs(parent: etree._Element):
+    """Every ``w:r`` of a paragraph in reading order, through wrappers and
+    revisions (not into runs: a run's own content is never a paragraph's)."""
+    for child in parent:
+        if child.tag == qn("w:r"):
+            yield child
+        elif child.tag in _RUN_CONTAINERS:
+            yield from _walk_runs(child)
+
+
+def _anchor_uid(op: ParaOp) -> str:
+    return (op.mod or op.orig).uid
+
+
+def redline_text(op: ParaOp) -> str:
+    """The text a paragraph shows in the redline: its equal, inserted and
+    deleted segments in order (a moved-to paragraph does not show its
+    deleted words, see ``MOVE_TO``); number labels are not included.
+    Comment offsets count characters of this text."""
+    return "".join(s.text for s in op.segments
+                   if not (op.op == "move_to" and s.kind == "delete"))
+
+
 class ParagraphWriter:
     """Writes the tracked changes of single paragraphs (any story).
 
@@ -436,10 +464,21 @@ class ParagraphWriter:
     """
 
     def __init__(self, rev: Revisions, numbering: Numbering | None = None,
-                 note_ids: dict[tuple[str, str], str] | None = None):
+                 note_ids: dict[tuple[str, str], str] | None = None,
+                 comments: dict[int, list[tuple[int, Comment]]] | None = None):
         self.rev = rev
         self.numbering = numbering
         self.note_ids = note_ids if note_ids is not None else {}
+        # Comments to anchor, by paragraph op (``id(op)``), with output ids;
+        # ``placed`` collects the ones written.
+        self.comments = comments or {}
+        self.placed: list[tuple[int, Comment]] = []
+        # Runs written by us that count differently in the redline text than
+        # their content says (id -> (run, characters)): number labels and the
+        # copy of a re-pointed note reference count 0, a dropped reference
+        # kept as an empty placeholder counts 1.
+        self.synthetic: dict[int, tuple[etree._Element, int]] = {}
+        self._extra_segs: set[int] = set()
 
     # -- runs --
 
@@ -458,7 +497,15 @@ class ParagraphWriter:
             t.set(_XML_SPACE, "preserve")
             out.append(_run(seg.run.rpr, t, deleted))
         elif src is not None:
-            out.append(_run(seg.run.rpr, src.kids[0], deleted, self.note_ids))
+            r = _run(seg.run.rpr, src.kids[0], deleted, self.note_ids)
+            if r is None:
+                # A reference to the original package, left out: keep an
+                # empty placeholder so comment offsets still count it.
+                r = etree.Element(qn("w:r"))
+                self.synthetic[id(r)] = (r, 1)
+            elif id(seg) in self._extra_segs:
+                self.synthetic[id(r)] = (r, 0)
+            out.append(r)
         if src is not None and last:
             out += [_run(r.find(qn("w:rPr")), c, deleted, self.note_ids)
                     for r, c in src.after]
@@ -614,6 +661,8 @@ class ParagraphWriter:
                 continue
             runs = _text_runs(text, rpr, deleted=tags[kind] in (
                 "w:del", "w:moveFrom"))
+            for r in runs:
+                self.synthetic[id(r)] = (r, 0)  # not part of the text
             if tags[kind] is None:
                 placed = runs
             else:
@@ -623,6 +672,128 @@ class ParagraphWriter:
             for el in placed:
                 p.insert(at, el)
                 at += 1
+
+    # -- comments --
+
+    def _run_length(self, r: etree._Element) -> int:
+        """Characters of redline text in one written run."""
+        if id(r) in self.synthetic:
+            return self.synthetic[id(r)][1]
+        return sum(self._child_length(el) for el in r)
+
+    @staticmethod
+    def _child_length(el: etree._Element) -> int:
+        if el.tag in (qn("w:t"), qn("w:delText")):
+            return len(el.text or "")
+        if el.tag in _TOKEN_TAGS:
+            return len(_TOKEN_TAGS[el.tag])
+        return 1 if el.tag == _ALT_CONTENT else 0
+
+    def _units(self, p: etree._Element) -> list[tuple[etree._Element, int]]:
+        return [(r, self._run_length(r)) for r in _walk_runs(p)]
+
+    def _split_run(self, r: etree._Element, k: int) -> etree._Element:
+        """Split ``r`` after its first ``k`` characters; returns the new run
+        holding the rest (placed right after ``r``)."""
+        second = etree.Element(qn("w:r"), attrib=dict(r.attrib))
+        rpr = r.find(qn("w:rPr"))
+        if rpr is not None:
+            second.append(copy.deepcopy(rpr))
+        at = 0
+        moving = False
+        for el in [e for e in r if e is not rpr]:
+            n = self._child_length(el)
+            if not moving and at >= k:
+                moving = True
+            elif not moving and n and at + n > k:
+                # Only text can straddle the cut (tokens are one character).
+                rest = copy.deepcopy(el)
+                rest.text = (el.text or "")[k - at:]
+                el.text = (el.text or "")[:k - at]
+                for t in (el, rest):
+                    t.set(_XML_SPACE, "preserve")
+                second.append(rest)
+                moving = True
+                continue
+            if moving:
+                second.append(el)
+            else:
+                at += n
+        r.addnext(second)
+        return second
+
+    def _point(self, r: etree._Element, before: bool) -> etree._Element:
+        """The element to insert a marker next to, so that the marker sits
+        directly before/after ``r`` and never inside a revision (a revision
+        wrapper is split around ``r`` when needed)."""
+        w = r.getparent()
+        if w.tag not in _REVISION_TAGS:
+            return r
+        siblings = ([e for e in w[:w.index(r)]] if before
+                    else [e for e in w[w.index(r) + 1:]])
+        if not siblings:
+            return w
+        tail = etree.Element(w.tag, attrib=dict(w.attrib))
+        tail.set(qn("w:id"), str(self.rev.next_id()))
+        if before:
+            tail.extend([r] + [e for e in w[w.index(r) + 1:]])
+            w.addnext(tail)
+            return tail
+        tail.extend(siblings)
+        w.addnext(tail)
+        return w
+
+    def anchor_comment(self, p: etree._Element, op: ParaOp, out_id: int,
+                       comment: Comment) -> None:
+        """Mark ``comment``'s range in the written paragraph ``p``."""
+        units = self._units(p)
+        if sum(n for _, n in units) != len(redline_text(op)):
+            raise ValueError("Não foi possível ancorar o comentário no "
+                             "parágrafo.")
+        pos = 0
+        start_run = None
+        for r, n in units:
+            if n and pos + n > comment.start:
+                start_run = r if pos == comment.start else self._split_run(
+                    r, comment.start - pos)
+                break
+            pos += n
+        units = self._units(p)
+        pos = 0
+        end_run = None
+        for r, n in units:
+            if n and pos < comment.end <= pos + n:
+                if comment.end < pos + n:
+                    self._split_run(r, comment.end - pos)
+                end_run = r
+                break
+            pos += n
+        if start_run is None or end_run is None:
+            raise ValueError("Comentário fora do texto do parágrafo.")
+        cid = str(out_id)
+        start = etree.Element(qn("w:commentRangeStart"))
+        start.set(qn("w:id"), cid)
+        self._point(start_run, before=True).addprevious(start)
+        end = etree.Element(qn("w:commentRangeEnd"))
+        end.set(qn("w:id"), cid)
+        ref = etree.Element(qn("w:r"))
+        rpr = etree.SubElement(ref, qn("w:rPr"))
+        etree.SubElement(rpr, qn("w:rStyle")).set(qn("w:val"),
+                                                  "CommentReference")
+        etree.SubElement(ref, qn("w:commentReference")).set(qn("w:id"), cid)
+        self.synthetic[id(ref)] = (ref, 0)
+        after = self._point(end_run, before=False)
+        after.addnext(end)
+        end.addnext(ref)
+
+    def drop_placeholders(self, root: etree._Element) -> None:
+        """Remove the empty placeholder runs (and revisions left empty)."""
+        for r, n in list(self.synthetic.values()):
+            if n == 1 and not len(r) and r.getparent() is not None:
+                parent = r.getparent()
+                parent.remove(r)
+                if parent.tag in _REVISION_TAGS and not len(parent):
+                    parent.getparent().remove(parent)
 
     # -- moves --
 
@@ -686,8 +857,9 @@ class ParagraphWriter:
                     mapped = self.note_ids.get(
                         (_NOTE_REF_TAGS[kid.tag], o_kid.get(qn("w:id"))))
                     if mapped is not None and mapped != kid.get(qn("w:id")):
-                        out += [Segment("delete", seg.text, o_run),
-                                Segment("insert", seg.text, seg.run)]
+                        extra = Segment("delete", seg.text, o_run)
+                        self._extra_segs.add(id(extra))
+                        out += [extra, Segment("insert", seg.text, seg.run)]
                         o_pos += len(seg.text)
                         continue
             if seg.kind != "insert":
@@ -697,12 +869,24 @@ class ParagraphWriter:
 
     def write_op(self, op: ParaOp, p: etree._Element | None,
                  mod: RunIndex | None) -> etree._Element | None:
-        """Apply one paragraph op.
+        """Apply one paragraph op and anchor its comments.
 
         ``p`` is the modified paragraph's element in the redline and ``mod``
         its run index (None for ops without a modified side). Returns the new
         element for ops that add a paragraph (delete, move_from), else None.
         """
+        new = self._write_op(op, p, mod)
+        self._extra_segs.clear()
+        mine = self.comments.get(id(op))
+        target = new if new is not None else p
+        if mine and target is not None:
+            for out_id, comment in mine:
+                self.anchor_comment(target, op, out_id, comment)
+                self.placed.append((out_id, comment))
+        return new
+
+    def _write_op(self, op: ParaOp, p: etree._Element | None,
+                  mod: RunIndex | None) -> etree._Element | None:
         kind = op.op
         if kind in ("delete", "move_from"):
             tags = MOVE_FROM if kind == "move_from" else PLAIN
@@ -1099,6 +1283,117 @@ def _plan_notes(cmp: Comparison, pkg: _Package
     return ids, new_notes
 
 
+# --- Comments -------------------------------------------------------------------
+
+_COMMENTS_CT = ("application/vnd.openxmlformats-officedocument."
+                "wordprocessingml.comments+xml")
+_OUT_OF_TEXT = "Comentário fora do texto do parágrafo."
+
+
+def _para_ops(ops: Iterable) -> Iterable[ParaOp]:
+    for op in ops:
+        if isinstance(op, TableOp):
+            for row in op.rows:
+                for cell in row.cells:
+                    yield from _para_ops(cell)
+        else:
+            yield op
+
+
+def _plan_comments(cmp: Comparison, comments: Sequence[Comment],
+                   taken: set[int]) -> dict[int, list[tuple[int, Comment]]]:
+    """Validate ``comments`` and give each an output id (its own when free,
+    else the next unused one); grouped by the ``id()`` of the paragraph op.
+
+    An anchor uid is the paragraph's uid in its own document, so a deleted
+    original paragraph can share it with a modified one: the op with a
+    modified side wins.
+    """
+    anchors: dict[str, ParaOp] = {}
+    for ops in cmp.stories.values():
+        for op in _para_ops(ops):
+            known = anchors.get(_anchor_uid(op))
+            if known is None or (known.mod is None and op.mod is not None):
+                anchors[_anchor_uid(op)] = op
+    used = set(taken)
+    planned: dict[int, list[tuple[int, Comment]]] = {}
+    for c in comments:
+        op = anchors.get(c.uid)
+        if op is None or not 0 <= c.start < c.end <= len(redline_text(op)):
+            raise ValueError(_OUT_OF_TEXT)
+        out_id = c.id
+        if out_id in used or out_id < 0:
+            out_id = max(used | {0}) + 1
+        used.add(out_id)
+        planned.setdefault(id(op), []).append((out_id, c))
+    return planned
+
+
+def _comment_element(out_id: int, c: Comment, author: str, date: str
+                     ) -> etree._Element:
+    el = etree.Element(qn("w:comment"))
+    el.set(qn("w:id"), str(out_id))
+    el.set(qn("w:author"), author)
+    el.set(qn("w:date"), date)
+    initials = "".join(w[0] for w in author.split())[:4]
+    if initials:
+        el.set(qn("w:initials"), initials)
+    for k, line in enumerate(c.text.split("\n")):
+        p = etree.SubElement(el, qn("w:p"))
+        if k == 0:
+            r = etree.SubElement(p, qn("w:r"))
+            etree.SubElement(r, qn("w:annotationRef"))
+        if line:
+            t = etree.SubElement(etree.SubElement(p, qn("w:r")), qn("w:t"))
+            t.text = line
+            t.set(_XML_SPACE, "preserve")
+    return el
+
+
+def _existing_comment_ids(mod: Document) -> set[int]:
+    """Comment ids in use in the modified package (comments and markers)."""
+    ids: set[int] = set()
+    for root in mod.xml.values():
+        for el in root.iter(qn("w:comment"), qn("w:commentRangeStart"),
+                            qn("w:commentRangeEnd"), qn("w:commentReference")):
+            val = el.get(qn("w:id"), "")
+            if val.isdigit():
+                ids.add(int(val))
+    return ids
+
+
+def _comments_root(pkg: _Package) -> etree._Element | None:
+    """The comments part of the redline: the modified document's, or a new
+    one with its relationship and content type (added once)."""
+    rels = pkg.plain_part(BODY_RELS)
+    types = pkg.plain_part(CONTENT_TYPES)
+    if rels is None or types is None:
+        return None
+    name = _notes_part_name(rels, "comment")
+    if name is not None and name in pkg.mod.xml:
+        return pkg.plain_part(name)
+    if name is None:
+        taken = set(pkg.mod.parts) | set(pkg.roots)
+        name = next(n for n in (f"word/comments{k or ''}.xml"
+                                for k in range(len(taken) + 2))
+                    if n not in taken)
+        ids = {rel.get("Id") for rel in rels}
+        rid = next(f"rIdBC{k}" for k in range(1, len(ids) + 2)
+                   if f"rIdBC{k}" not in ids)
+        rel = etree.SubElement(rels, f"{{{_REL_NS}}}Relationship")
+        rel.set("Id", rid)
+        rel.set("Type", f"{NS['r']}/comments")
+        rel.set("Target", name[len("word/"):])
+    root = etree.Element(qn("w:comments"),
+                         nsmap={"w": NS["w"], "r": NS["r"]})
+    pkg.roots[name] = root
+    if not any(o.get("PartName") == f"/{name}" for o in types):
+        override = etree.SubElement(types, f"{{{_CT_NS}}}Override")
+        override.set("PartName", f"/{name}")
+        override.set("ContentType", _COMMENTS_CT)
+    return root
+
+
 # --- Entry point ----------------------------------------------------------------
 
 def write_redline(cmp: Comparison, out_path: str | Path, *,
@@ -1111,8 +1406,12 @@ def write_redline(cmp: Comparison, out_path: str | Path, *,
     body, headers/footers (one found only in the original has no part to go
     to and is left out) and notes (a note only in the original is re-added,
     deleted). ``keep_auto_numbering`` keeps Word's automatic numbering
-    instead of writing numbers as text. ``comments`` is accepted for the
-    comment writer; it has no effect yet.
+    instead of writing numbers as text. ``comments`` are written as native
+    Word comments (same author and date as the tracked changes), each over
+    its character range of one paragraph's ``redline_text``; a comment on
+    text the redline does not contain (e.g. a header only in the original)
+    is left out. Raises ``ValueError`` for a comment whose paragraph or
+    range does not exist.
     """
     out_path = Path(out_path)
     mod = cmp.modified
@@ -1134,11 +1433,19 @@ def write_redline(cmp: Comparison, out_path: str | Path, *,
     others = [el for name, el in mod.xml.items() if name not in pkg.roots]
     rev = Revisions(author, date or datetime.now(),
                     start=_max_revision_id(others) + 1)
+    planned = _plan_comments(cmp, comments, _existing_comment_ids(mod))
     writer = ParagraphWriter(
-        rev, Numbering(cmp.original, mod, keep_auto_numbering), note_ids)
+        rev, Numbering(cmp.original, mod, keep_auto_numbering), note_ids,
+        planned)
     for key, ops in cmp.stories.items():
         if key in targets:
             write_story(ops, targets[key], pkg.emap, writer)
+    for root in pkg.roots.values():
+        writer.drop_placeholders(root)
+    if writer.placed:
+        croot = _comments_root(pkg)
+        for out_id, c in writer.placed:
+            croot.append(_comment_element(out_id, c, rev.author, rev.date))
     for root in pkg.roots.values():
         for container in {id(p.getparent()): p.getparent()
                           for p in root.iter(qn("w:p")) if _marks(p)
