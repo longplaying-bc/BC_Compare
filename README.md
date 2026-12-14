@@ -34,10 +34,10 @@ Como o programa não é assinado digitalmente, o Windows pode mostrar "O Windows
 2. Clique em **Comparar**.
 3. Navegue pela **lista de alterações**; clicar em um item leva ao trecho correspondente.
 4. Use a aba **Redline** para ver o documento único com as marcas.
-5. Se quiser, ative a opção de **comentários** (veja abaixo), escreva o **autor** que aparecerá nas alterações (padrão: "BC Compare") e escolha se quer manter a **numeração automática** do Word (por padrão ela é convertida em texto para que a comparação fique exata).
+5. Se quiser, selecione um trecho do texto e clique em **Comentar** para escrever um comentário; ele vira um comentário do Word no arquivo exportado. Defina também o **nome do autor** que aparecerá nas alterações (padrão: "BC Compare") e se quer **manter a numeração automática** do Word (por padrão ela é convertida em texto para que a comparação fique exata).
 6. Clique em **Exportar** e abra o arquivo no Word.
 
-Comentários do Word presentes nos documentos (no corpo do texto e nas notas de rodapé/fim) são levados para o arquivo exportado.
+Os comentários feitos no programa podem ser colocados no corpo do texto e nas notas de rodapé/fim.
 
 ### Formatos aceitos
 
