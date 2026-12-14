@@ -1,0 +1,185 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; script-src 'self' 'unsafe-inline' 'unsafe-eval'; connect-src 'self'; font-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none'">
+<title>BC Compare</title>
+<link rel="stylesheet" href="app.css">
+</head>
+<body>
+
+<div id="banner" class="banner" role="alert" hidden>
+  <span id="banner-texto"></span>
+  <button type="button" id="banner-fechar" class="banner-fechar" aria-label="Fechar aviso">×</button>
+</div>
+
+<!-- Start screen -->
+<section id="tela-inicio" class="tela-inicio">
+  <div class="marca">
+    <svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="#1D4ED8" stroke-width="2" aria-hidden="true"><rect x="3" y="4" width="8" height="16" rx="1"></rect><rect x="13" y="4" width="8" height="16" rx="1"></rect></svg>
+    <h1>BC Compare</h1>
+  </div>
+  <p class="instrucao">Arraste os dois documentos Word, ou clique para escolher.</p>
+  <div class="zonas">
+    <button type="button" id="zona-original" class="zona" data-zona="original">
+      <svg width="36" height="36" viewBox="0 0 24 24" fill="none" stroke="#4B5563" stroke-width="1.6" aria-hidden="true"><path d="M14 3H6a1 1 0 0 0-1 1v16a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1V8z"></path><path d="M14 3v5h5"></path></svg>
+      <span class="zona-rotulo">Original</span>
+      <span class="zona-nome">Solte o arquivo aqui</span>
+      <span class="zona-estado">.docx, .doc ou .pdf</span>
+    </button>
+    <button type="button" id="inverter" class="inverter" aria-label="Inverter original e modificado" title="Inverter original e modificado">⇄</button>
+    <button type="button" id="zona-modificado" class="zona" data-zona="modificado">
+      <svg width="36" height="36" viewBox="0 0 24 24" fill="none" stroke="#4B5563" stroke-width="1.6" aria-hidden="true"><path d="M12 16V4"></path><path d="M7 9l5-5 5 5"></path><path d="M4 20h16"></path></svg>
+      <span class="zona-rotulo">Modificado</span>
+      <span class="zona-nome">Solte o arquivo aqui</span>
+      <span class="zona-estado">.docx, .doc ou .pdf</span>
+    </button>
+  </div>
+  <div class="acoes-inicio">
+    <button type="button" id="comparar" class="botao-primario botao-grande" disabled>Comparar</button>
+    <span class="nota">Os arquivos não saem do seu computador.</span>
+  </div>
+  <div id="recentes" class="recentes" hidden>
+    <span class="recentes-titulo">Recentes:</span>
+    <span id="recentes-lista" class="recentes-lista"></span>
+  </div>
+</section>
+
+<!-- Comparison screen -->
+<section id="tela-comparacao" class="tela-comparacao" hidden>
+  <header class="topo">
+    <div class="marca marca-pequena">
+      <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="#1D4ED8" stroke-width="2" aria-hidden="true"><rect x="3" y="4" width="8" height="16" rx="1"></rect><rect x="13" y="4" width="8" height="16" rx="1"></rect></svg>
+      <h1>BC Compare</h1>
+    </div>
+    <div class="chip"><span class="chip-rotulo">Original</span><span id="nome-original"></span></div>
+    <button type="button" id="inverter-comparacao" class="botao-icone" aria-label="Inverter original e modificado" title="Inverter original e modificado e comparar de novo">⇄</button>
+    <div class="chip"><span class="chip-rotulo">Modificado</span><span id="nome-modificado"></span></div>
+    <button type="button" id="nova" class="botao-secundario">Nova comparação</button>
+    <div class="espaco"></div>
+    <div class="abas" role="tablist">
+      <button type="button" role="tab" id="aba-lado" class="aba ativa" aria-selected="true">Lado a lado</button>
+      <button type="button" role="tab" id="aba-redline" class="aba" aria-selected="false">Redline</button>
+    </div>
+    <button type="button" id="exportar" class="botao-primario">Exportar redline (.docx)</button>
+  </header>
+
+  <div class="corpo">
+    <!-- Side panel: change list (side by side) -->
+    <aside id="lateral-lado" class="lateral">
+      <div class="lateral-topo">
+        <div class="titulo-linha">
+          <h2>Alterações</h2>
+          <span id="total" class="discreto"></span>
+        </div>
+        <div id="filtros" class="filtros"></div>
+        <label class="busca">
+          <span class="oculto">Buscar nas alterações</span>
+          <input id="busca" type="search" placeholder="Buscar nas alterações…" autocomplete="off">
+        </label>
+      </div>
+      <ol id="lista" class="lista"></ol>
+      <div class="lateral-rodape">
+        <span>Clique numa alteração para ir até ela</span>
+        <span id="posicao"></span>
+      </div>
+    </aside>
+
+    <!-- Side panel: redline -->
+    <aside id="lateral-redline" class="lateral lateral-redline" hidden>
+      <div>
+        <h2>Resumo</h2>
+        <div id="resumo" class="resumo"></div>
+      </div>
+      <div>
+        <h2>O arquivo exportado terá</h2>
+        <ul class="itens-exportacao">
+          <li>Controle de alterações real do Word (aceitar / rejeitar)</li>
+          <li>Autor das alterações: <b id="autor-previa">BC Compare</b> (editável)</li>
+          <li>Formatação do documento modificado preservada</li>
+          <li>Seus comentários como comentários do Word</li>
+        </ul>
+      </div>
+      <label class="campo">
+        Nome do autor nas alterações
+        <input id="autor" type="text" value="BC Compare" maxlength="100" autocomplete="off">
+      </label>
+      <label class="marcador">
+        <input id="manter-numeracao" type="checkbox">
+        Manter numeração automática do Word
+      </label>
+      <div class="comentarios-bloco">
+        <div class="titulo-linha">
+          <h2>Comentários</h2>
+          <span id="total-comentarios" class="discreto"></span>
+        </div>
+        <p id="comentarios-vazio" class="discreto dica">Selecione um trecho do texto para comentar.</p>
+        <ol id="comentarios" class="comentarios"></ol>
+      </div>
+    </aside>
+
+    <main class="principal">
+      <div class="barra">
+        <button type="button" id="anterior" class="botao-barra" aria-label="Alteração anterior">↑ Anterior</button>
+        <button type="button" id="proxima" class="botao-barra" aria-label="Próxima alteração">↓ Próxima</button>
+        <span id="barra-dica" class="discreto">Rolagem sincronizada entre os dois lados</span>
+      </div>
+
+      <div id="vista-lado" class="vista-lado">
+        <section class="painel">
+          <div class="painel-titulo">ORIGINAL · <span id="titulo-original"></span></div>
+          <div id="rolagem-original" class="rolagem" tabindex="0">
+            <article id="doc-original" class="documento"></article>
+          </div>
+        </section>
+        <section class="painel">
+          <div class="painel-titulo">MODIFICADO · <span id="titulo-modificado"></span></div>
+          <div id="rolagem-modificado" class="rolagem" tabindex="0">
+            <article id="doc-modificado" class="documento"></article>
+          </div>
+        </section>
+      </div>
+
+      <div id="vista-redline" class="vista-redline" hidden>
+        <div id="rolagem-redline" class="rolagem rolagem-redline" tabindex="0">
+          <article id="doc-redline" class="documento documento-redline"></article>
+        </div>
+      </div>
+
+      <div class="legenda">
+        <span><span class="ins">Texto inserido</span></span>
+        <span><span class="del">Texto removido</span></span>
+        <span><span class="mov">Texto movido</span></span>
+        <span id="legenda-comentario" hidden><mark class="coment">Comentário</mark></span>
+        <span class="discreto">A numeração automática das cláusulas é comparada como texto</span>
+      </div>
+    </main>
+  </div>
+</section>
+
+<!-- Floating comment button / form (redline) -->
+<div id="flutuante" class="flutuante" hidden>
+  <button type="button" id="comentar" class="botao-primario botao-pequeno">Comentar</button>
+  <p id="flutuante-aviso" class="flutuante-aviso" hidden></p>
+  <form id="form-comentario" class="form-comentario" hidden>
+    <label class="campo">
+      <span>Comentário sobre “<span id="form-trecho"></span>”</span>
+      <textarea id="texto-comentario" rows="4" maxlength="5000"></textarea>
+    </label>
+    <div class="form-acoes">
+      <button type="button" id="cancelar-comentario" class="botao-secundario botao-pequeno">Cancelar</button>
+      <button type="submit" class="botao-primario botao-pequeno">Adicionar</button>
+    </div>
+  </form>
+</div>
+
+<div id="sobreposicao" class="sobreposicao" hidden>
+  <div class="sobreposicao-caixa">
+    <div class="girando" aria-hidden="true"></div>
+    <span id="sobreposicao-texto">Comparando…</span>
+  </div>
+</div>
+
+<script src="app.js"></script>
+</body>
+</html>
