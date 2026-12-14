@@ -253,11 +253,13 @@ def diff_para(orig: Para | None, mod: Para | None, *,
                _token_at(tk_m[1], len(mod.text), mb.end(1))]
         if None not in cut:
             a1, a2, b1, b2 = cut
-            return _merge(
-                _diff_tokens(orig, mod, tk_o, tk_m, 0, a1, 0, b1)
-                + _slice(orig, ma.start(1), ma.end(1), "delete")
-                + _slice(mod, mb.start(1), mb.end(1), "insert")
-                + _diff_tokens(orig, mod, tk_o, tk_m, a2, n_o, b2, n_m))
+            # Merged part by part: text inserted or deleted right next to
+            # a label must never fuse into it (see label_segments).
+            return (_merge(_diff_tokens(orig, mod, tk_o, tk_m, 0, a1, 0, b1))
+                    + _merge(_slice(orig, ma.start(1), ma.end(1), "delete"))
+                    + _merge(_slice(mod, mb.start(1), mb.end(1), "insert"))
+                    + _merge(_diff_tokens(orig, mod, tk_o, tk_m,
+                                          a2, n_o, b2, n_m)))
     return _merge(_diff_tokens(orig, mod, tk_o, tk_m, 0, n_o, 0, n_m))
 
 
@@ -397,10 +399,13 @@ def align_blocks(orig: list[Block], mod: list[Block]
 # --- Ops ---------------------------------------------------------------------
 
 # A typed clause number at the start of a paragraph: "14.", "15.2", "3)",
-# "a)", "(b)", "iv.", followed by whitespace.
+# "a)", "(b)", "iv.", followed by whitespace; a digit label closed by "." or
+# ")" may also be followed directly by a letter ("14.1.Os"), which neither
+# decimals ("2.5kg") nor abbreviations ("e.g.") are.
 _LEAD_NUM_RE = re.compile(
-    r"\s*(\d+(?:\.\d+)*[.)]|\d+(?:\.\d+)+|[a-zA-Z][.)]|\([a-zA-Z0-9]+\)"
-    r"|[ivxlcdmIVXLCDM]+[.)])(?=\s)")
+    r"\s*(\d+(?:\.\d+)*[.)](?=[^\W\d_])"
+    r"|(?:\d+(?:\.\d+)*[.)]|\d+(?:\.\d+)+|[a-zA-Z][.)]|\([a-zA-Z0-9]+\)"
+    r"|[ivxlcdmIVXLCDM]+[.)])(?=\s))")
 # Amounts with a thousands separator ("1.500", "2.000.000") are not numbers.
 _THOUSANDS_RE = re.compile(r"\d{1,3}(?:\.\d{3})+[.)]?")
 
@@ -472,13 +477,16 @@ def label_segments(op: ParaOp) -> set[int]:
     if labels is None or (op.old_number, op.new_number) != (
             labels[0].group(1), labels[1].group(1)):
         return set()
-    end_o, end_m = labels[0].end(1), labels[1].end(1)
+    lo_o, end_o = labels[0].span(1)
+    lo_m, end_m = labels[1].span(1)
     out: set[int] = set()
     p_o = p_m = 0
     for k, s in enumerate(op.segments):
-        if s.kind == "delete" and p_o < end_o:
+        # Exactly the label's extent (diff_para never merges across it).
+        if s.kind == "delete" and lo_o <= p_o and p_o + len(s.text) <= end_o:
             out.add(k)
-        elif s.kind == "insert" and p_m < end_m:
+        elif (s.kind == "insert" and lo_m <= p_m
+              and p_m + len(s.text) <= end_m):
             out.add(k)
         if s.kind != "insert":
             p_o += len(s.text)

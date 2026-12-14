@@ -359,6 +359,11 @@ PAIRS = {
          "14.2. Fica eleito o foro."],
         ["14. Garantias", "15. Prazo",
          "15.1. Os pagamentos serão mensais.", "15.2. Fica eleito o foro."]),
+    "typed_label_neighbours": (
+        ["14.1. Os pagamentos serão mensais.", "14.2. Nota: o foro é SP.",
+         "14.3.Texto colado ao número."],
+        ["15.1. Nota: Os pagamentos serão mensais.", "15.2. O foro é SP.",
+         "15.3.Texto colado ao número novo."]),
     # Tables.
     "table_row_insert": ([A, _table(R1, R2, R3), C],
                          [A, _table(R1, R2, RX, R3), C]),

@@ -664,3 +664,31 @@ def test_move_check_covers_200_leftovers_per_side():
     assert time.perf_counter() - t0 < 5
     for k in range(0, 200, 20):
         assert (k, 1000 + k) in found
+
+
+def test_text_inserted_right_after_label_is_not_label(tmp_path):
+    for new in ["15.1. Nota: Os pagamentos serão mensais.",
+                "15.1. (a) Os pagamentos serão mensais."]:
+        cmp = _cmp(tmp_path, ["14.1. Os pagamentos serão mensais."], [new])
+        op = cmp.stories["body"][0]
+        assert _segs(op)[:2] == [("delete", "14.1."), ("insert", "15.1.")]
+        changes = [(c.kind, c.uid) for c in cmp.changes]
+        assert changes == [("renumber", "m:body:0"), ("insert", "m:body:0")]
+    # Deleted right after the label, likewise.
+    cmp = _cmp(tmp_path, ["14.1. Nota: Os pagamentos serão mensais."],
+               ["15.1. Os pagamentos serão mensais."])
+    assert [c.kind for c in cmp.changes] == ["renumber", "delete"]
+
+
+def test_label_without_space_before_text(tmp_path):
+    cmp = _cmp(tmp_path, ["14.1.Os pagamentos serão mensais."],
+               ["15.1.Os pagamentos serão mensais."])
+    op = cmp.stories["body"][0]
+    assert op.op == "renumber"
+    assert (op.old_number, op.new_number) == ("14.1.", "15.1.")
+    assert _segs(op)[:2] == [("delete", "14.1."), ("insert", "15.1.")]
+    # Decimals, amounts and abbreviations are not labels.
+    for o, m in [("2.5kg de areia por metro.", "3.5kg de areia por metro."),
+                 ("1.500.Reais por mês.", "2.500.Reais por mês."),
+                 ("e.g. algo assim.", "i.e. algo assim.")]:
+        assert _cmp(tmp_path, [o], [m]).stories["body"][0].op == "modify"
