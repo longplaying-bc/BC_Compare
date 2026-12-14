@@ -26,8 +26,8 @@ def _plain(el):
     out = [] if el.tag != "br" else ["\n"]
     if el.get("class") == "num":
         return ""
-    if el.get("class") == "obj":
-        out.append("￼")
+    if "obj" in (el.get("class") or "").split():
+        return "￼"  # one character, whatever the marker's markup
     elif el.text:
         out.append(el.text)
     for child in el:
@@ -193,7 +193,7 @@ def test_summary_and_changes_json(tmp_path):
     js = changes_json(cmp)
     assert [j["id"] for j in js] == [c.id for c in cmp.changes]
     assert set(js[0]) == {"id", "kind", "location", "old_text", "new_text",
-                          "uid"}
+                          "uid", "trechos"}
     assert all(j["uid"] == c.uid for j, c in zip(js, cmp.changes))
     assert summary(_cmp(tmp_path, [A], [A])) == {
         "insert": 0, "delete": 0, "replace": 0, "move": 0, "renumber": 0,
@@ -231,3 +231,128 @@ def test_commentable_is_an_allow_list(tmp_path):
         sections = {s.get("data-story"): s.get("data-commentable")
                     for s in _frag(view).xpath("//section")}
         assert sections == {"body": "true", "comments:1": None}
+
+
+def _fld(code, result):
+    return ('<w:r><w:fldChar w:fldCharType="begin"/></w:r>'
+            f'<w:r><w:instrText xml:space="preserve">{code}</w:instrText></w:r>'
+            '<w:r><w:fldChar w:fldCharType="separate"/></w:r>'
+            f'<w:r><w:t>{result}</w:t></w:r>'
+            '<w:r><w:fldChar w:fldCharType="end"/></w:r>')
+
+
+def test_note_references_show_note_number(tmp_path):
+    # A note inserted first renumbers the paired note: 1 in the original,
+    # 2 in the modified document.
+    first = "Nota sobre o reajuste anual pelo IPCA acumulado."
+    new = "Nota nova sobre a confidencialidade das informações."
+    ref = lambda text, nid: (f'<w:p><w:r><w:t>{text}</w:t></w:r><w:r>'
+                             f'<w:footnoteReference w:id="{nid}"/></w:r></w:p>')
+    o = read_docx(make_docx(tmp_path / "o.docx", [A, ref(B, 7)],
+                            footnotes={7: [first]}))
+    m = read_docx(make_docx(tmp_path / "m.docx", [ref(A, 3), ref(B, 9)],
+                            footnotes={3: [new], 9: [first]}))
+    cmp = compare(o, m)
+    views = render_views(cmp)
+
+    def notes(view):
+        return [(sup.get("class"), sup.get("data-n"), sup.text_content())
+                for sup in _frag(views[view]).xpath(
+                    "//section[@data-story='body']//sup")]
+    assert notes("original") == [("obj nota", "1", "◻")]
+    assert notes("modified") == [("obj nota", "1", "◻"), ("obj nota", "2", "◻")]
+    assert notes("redline") == notes("modified")
+    # Still one character per reference in the redline (offset contract).
+    for p in _paras(views["redline"]):
+        op = {anchor_uid(op): op for op in cmp.stories["body"]}.get(
+            p.get("data-uid"))
+        if op is not None:
+            assert _plain(p) == redline_text(op)
+            assert p.get("data-rtext-len") == str(len(redline_text(op)))
+    # A deleted reference shows the original note's number.
+    m2 = read_docx(make_docx(tmp_path / "m2.docx", [A, B]))
+    red = render_views(compare(o, m2))["redline"]
+    assert '<sup class="obj nota" data-n="1">' in red
+
+
+def test_field_characters_are_hidden(tmp_path):
+    body_o = [f'<w:p><w:r><w:t xml:space="preserve">Conforme a </w:t></w:r>'
+              f'{_fld(" REF _Ref5 ", "Cláusula 5")}'
+              '<w:r><w:t xml:space="preserve">, o prazo é de 30 dias.</w:t></w:r></w:p>']
+    body_m = [body_o[0].replace("30 dias", "45 dias")]
+    cmp = _cmp(tmp_path, body_o, body_m)
+    views = render_views(cmp)
+    for view in views.values():
+        frag = _frag(view)
+        assert len(frag.xpath("//span[@class='obj oculto']")) == 3
+        assert not frag.xpath("//span[@class='obj']")
+    op = cmp.stories["body"][0]
+    p = _paras(views["redline"])[0]
+    assert _plain(p) == redline_text(op)
+    assert p.get("data-rtext-len") == str(len(redline_text(op)))
+
+
+def test_drawings_stay_visible(tmp_path):
+    pic = '<w:p><w:r><w:t>Logo</w:t></w:r><w:r><w:drawing/></w:r></w:p>'
+    cmp = _cmp(tmp_path, [pic, A], [pic, B])
+    assert '<span class="obj">◻</span>' in render_views(cmp)["modified"]
+
+
+def _trechos(js):
+    return "".join({"del": "[-{}-]", "ins": "{{+{}+}}", "mov": "<{}>",
+                    "eq": "{}"}[t["tipo"]].format(t["texto"])
+                   for t in js["trechos"])
+
+
+def test_change_list_shows_only_what_changed(tmp_path):
+    o = ["14.2. A CONTRATANTE pagará no prazo de 30 (trinta) dias contados "
+         "do recebimento da nota fiscal.",
+         "14.3. Em caso de atraso, incidirá multa de 2% sobre o valor devido, "
+         "sem prejuízo de perdas e danos.",
+         "15.1. A CONTRATADA executará os serviços observando as normas.",
+         "Texto novo e independente."]
+    m = ["15.2. A CONTRATANTE pagará no prazo de 45 (quarenta e cinco) dias "
+         "contados do recebimento da nota fiscal.",
+         "15.3. Em caso de atraso, incidirá multa de 2% sobre o valor devido.",
+         "16.1. A CONTRATADA executará os serviços observando as normas e a "
+         "legislação.",
+         "Texto novo e independente."]
+    js = changes_json(_cmp(tmp_path, o, m))
+    got = [(j["kind"], j["location"], _trechos(j)) for j in js]
+    assert got == [
+        ("renumber", "Cl. 15.2", "[-14.2.-] → {+15.2.+}"),
+        ("replace", "Cl. 15.2", "[-30 (trinta)-] → {+45 (quarenta e cinco)+}"),
+        ("renumber", "Cl. 15.3", "[-14.3.-] → {+15.3.+}"),
+        ("delete", "Cl. 15.3", "…o valor devido [-, sem prejuízo de perdas e danos-]"),
+        ("renumber", "Cl. 16.1", "[-15.1.-] → {+16.1.+}"),
+        ("insert", "Cl. 16.1", "…observando as normas {+e a legislação+}"),
+    ]
+
+
+def test_change_list_several_hunks_and_whole_paragraphs(tmp_path):
+    o = [A, "O preço será pago em doze parcelas mensais e iguais pelo cliente."]
+    m = [A, "O valor será pago em dez parcelas mensais e iguais pelo cliente.",
+         "Parágrafo inteiramente novo."]
+    js = changes_json(_cmp(tmp_path, o, m))
+    assert [_trechos(j) for j in js] == [
+        "[-preço-] → {+valor+} … [-doze-] → {+dez+}",
+        "{+Parágrafo inteiramente novo.+}"]
+
+
+def test_redline_number_labels_are_apart(tmp_path):
+    cmp = _all_kinds(tmp_path)
+    red = render_views(cmp)["redline"]
+    rn = [op for op in cmp.stories["body"] if op.op == "renumber"][0]
+    p = [p for p in _paras(red) if p.get("data-uid") == anchor_uid(rn)][0]
+    assert p.xpath("./span[@class='num']")[0].text_content() == (
+        f"{rn.old_number} {rn.new_number}")
+
+
+def test_renumbered_clause_label_has_renumber_change_id(tmp_path):
+    cmp = _cmp(tmp_path, ["14.3. Multa de 2%, sem prejuízo de perdas."],
+               ["15.3. Multa de 2%."])
+    renumber, delete = cmp.changes
+    red = render_views(cmp)["redline"]
+    assert f'<span class="del" data-change="{renumber.id}">14.3.</span>' in red
+    assert f'<span class="ins" data-change="{renumber.id}">15.3.</span>' in red
+    assert f'<span class="del" data-change="{delete.id}">, sem prejuízo' in red
