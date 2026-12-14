@@ -10,6 +10,7 @@ Compara dois contratos em Word e gera um arquivo **.docx com as alterações mar
 
 - Você escolhe o contrato **original** e o **modificado**.
 - O programa mostra os dois lado a lado, com as diferenças destacadas, e uma **lista de alterações** para navegar de uma em uma.
+- São comparados o corpo do texto, as tabelas, os **cabeçalhos e rodapés** e as **notas de rodapé e de fim**. Imagens, gráficos, símbolos (como caixas de seleção ☐/☒) e equações também são comparados: uma imagem trocada aparece como alteração.
 - A aba **Redline** mostra o documento único com tudo marcado: inserções em azul sublinhado, exclusões em vermelho riscado e trechos movidos em verde com sublinhado/risco duplo.
 - Você exporta um arquivo .docx que, aberto no Word, tem alterações reais: dá para **Aceitar** ou **Rejeitar** cada uma, como em qualquer revisão.
 
@@ -37,23 +38,24 @@ Como o programa não é assinado digitalmente, o Windows pode mostrar "O Windows
 5. Se quiser, selecione um trecho do texto e clique em **Comentar** para escrever um comentário; ele vira um comentário do Word no arquivo exportado. Defina também o **nome do autor** que aparecerá nas alterações (padrão: "BC Compare") e se quer **manter a numeração automática** do Word (por padrão ela é convertida em texto para que a comparação fique exata).
 6. Clique em **Exportar** e abra o arquivo no Word.
 
-Os comentários feitos no programa podem ser colocados no corpo do texto e nas notas de rodapé/fim.
+Só é possível comentar trechos do corpo e das notas de rodapé/fim; cabeçalhos e rodapés são comparados mas não aceitam comentários.
 
 ### Formatos aceitos
 
 - **.docx**: funciona sem nada além do programa.
-- **.doc** e **.pdf**: o programa usa o **Microsoft Word instalado** no seu computador para converter o arquivo antes de comparar. Sem o Word, só é possível usar .docx. (Conversão de PDF depende da qualidade do PDF; PDFs escaneados não funcionam.)
+- **.doc** e **.pdf**: o programa usa o **Microsoft Word instalado** no seu computador para converter o arquivo antes de comparar. Sem o Word, só é possível usar .docx. (Conversão de PDF depende da qualidade do PDF; PDFs escaneados não funcionam.) Arquivos protegidos por senha precisam ter a senha removida no Word antes.
 
 ### Privacidade
 
-Nenhum documento sai do seu computador. O programa **não usa a internet**: não envia dados, não tem telemetria, não verifica atualizações e não carrega nada de sites. Arquivos temporários ficam numa pasta temporária que é apagada ao fechar.
+Nenhum documento sai do seu computador. O programa **não usa a internet**: não envia dados, não tem telemetria, não verifica atualizações e não carrega nada de sites. As cópias convertidas de .doc/.pdf ficam numa pasta temporária que é apagada assim que os documentos são lidos.
 
 ### Limitações
 
 - **Mudanças só de formatação** (negrito, fonte, tamanho, cor etc.) **não são detectadas**.
 - **Caixas de texto** e **códigos de campo** (por exemplo, sumário e referências cruzadas automáticas) não são comparados.
-- Os **comentários** só são lidos no corpo do documento e nas notas (rodapé/fim); comentários em cabeçalhos e rodapés não são considerados.
-- Documentos que já têm alterações controladas são lidos como se todas tivessem sido aceitas.
+- Só é possível comentar trechos do corpo e das notas de rodapé/fim; cabeçalhos e rodapés são comparados mas não aceitam comentários.
+- Documentos que já têm alterações controladas (por exemplo, revisões pendentes da outra parte) são lidos como se todas tivessem sido aceitas.
+- Listas com numeração que o programa não reproduz (por exemplo, por extenso: "Primeiro", "Segundo") ficam com a numeração automática do Word no arquivo exportado, e uma mudança só de número nelas não é listada.
 
 ### Checklist de teste no Windows
 
@@ -68,6 +70,11 @@ Para fazer uma vez, num computador Windows com Word instalado:
 - [ ] Os comentários aparecem no painel de comentários do Word.
 - [ ] Um arquivo .doc e um .pdf são convertidos e comparados.
 - [ ] Parágrafo apagado imediatamente antes de uma tabela e parágrafo apagado no fim do documento: exportar, abrir no Word e conferir.
+- [ ] Documento com alterações controladas pendentes da outra parte (inclusive uma cláusula numerada inteira e uma linha de tabela apagadas): a comparação usa a versão com tudo aceito; conferir Aceitar/Rejeitar todas no arquivo exportado.
+- [ ] Numeração jurídica (isLgl, por exemplo "ARTIGO I" com subitens "1.01"): os números convertidos em texto conferem com os do Word.
+- [ ] Tabela dentro de controle de conteúdo (seção repetitiva): uma mudança de valor aparece e Rejeitar todas volta ao valor original.
+- [ ] Imagens: uma imagem apagada volta com Rejeitar todas; uma imagem trocada aparece como alteração. Uma equação alterada também.
+- [ ] Um .doc protegido por senha mostra a mensagem de senha (sem travar e sem deixar o Word aberto no Gerenciador de Tarefas).
 
 ## Para quem desenvolve
 
