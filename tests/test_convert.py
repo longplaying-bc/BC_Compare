@@ -114,3 +114,67 @@ def test_bytes_stderr_word_missing(tmp_path):
                                stderr=b"COM class factory ... 80040154")
     with pytest.raises(ConversionError, match=WORD_MSG):
         ensure_docx(tmp_path / "a.doc", tmp_path, runner=run)
+
+
+def test_open_passes_dummy_passwords_and_no_encoding_dialog(tmp_path):
+    calls = []
+    ensure_docx(tmp_path / "a.doc", tmp_path, runner=ok_runner(calls))
+    script = calls[0][0][-1]
+    # FileName, ConfirmConversions, ReadOnly, AddToRecentFiles,
+    # PasswordDocument, PasswordTemplate, Revert, WritePasswordDocument,
+    # WritePasswordTemplate, Format, Encoding, Visible, OpenAndRepair,
+    # DocumentDirection, NoEncodingDialog
+    assert ("Documents.Open($env:BC_IN, $false, $true, $false, 'x', 'x', "
+            "$false, 'x', 'x', 0, [Type]::Missing, $false, $false, 0, "
+            "$true)") in script
+    assert "BC_WORD_PID=" in script
+
+
+def test_timeout_kills_the_word_process_it_started(tmp_path):
+    calls = []
+
+    def run(cmd, **kw):
+        calls.append((cmd, kw))
+        if cmd[0] == "powershell":
+            raise subprocess.TimeoutExpired(
+                cmd, 1, output=b"BC_WORD_PID=4242\r\n")
+        return SimpleNamespace(returncode=0, stdout=b"", stderr=b"")
+    with pytest.raises(ConversionError, match="demorou"):
+        ensure_docx(tmp_path / "a.doc", tmp_path, runner=run)
+    kill, kw = calls[1]
+    assert kill == ["taskkill", "/PID", "4242", "/F"]
+    assert kw["creationflags"] == getattr(subprocess, "CREATE_NO_WINDOW", 0)
+
+
+@pytest.mark.parametrize("output", [None, b"", b"BC_WORD_PID=\r\n",
+                                    b"BC_WORD_PID=abc\r\n"])
+def test_timeout_without_word_pid_kills_nothing(tmp_path, output):
+    calls = []
+
+    def run(cmd, **kw):
+        calls.append(cmd)
+        raise subprocess.TimeoutExpired(cmd, 1, output=output)
+    with pytest.raises(ConversionError, match="demorou"):
+        ensure_docx(tmp_path / "a.doc", tmp_path, runner=run)
+    assert len(calls) == 1
+
+
+def test_failed_kill_still_reports_timeout(tmp_path):
+    def run(cmd, **kw):
+        if cmd[0] == "powershell":
+            raise subprocess.TimeoutExpired(cmd, 1, output="BC_WORD_PID=7\n")
+        raise OSError("sem taskkill")
+    with pytest.raises(ConversionError, match="demorou"):
+        ensure_docx(tmp_path / "a.doc", tmp_path, runner=run)
+
+
+@pytest.mark.parametrize("err", [
+    "The password is incorrect. Word cannot open the document.",
+    "A senha está incorreta. O Word não pode abrir o documento.",
+    "Exception from HRESULT: 0x800A1520 (5408)"])
+def test_password_protected_document(tmp_path, err):
+    def run(cmd, **kw):
+        return SimpleNamespace(returncode=1, stdout="BC_WORD_PID=1\n",
+                               stderr=err)
+    with pytest.raises(ConversionError, match="protegido por senha"):
+        ensure_docx(tmp_path / "a.doc", tmp_path, runner=run)
