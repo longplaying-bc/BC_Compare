@@ -129,7 +129,7 @@ async function selectText(page, selector, needle, endSelector, endNeedle) {
   assert.strictEqual(await frag((c) => c.kind === "replace" && c.new_text.includes("45 (quarenta")),
     "30 (trinta) → 45 (quarenta e cinco)");
   assert.strictEqual(await frag((c) => c.kind === "delete"),
-    "…o valor devido , sem prejuízo de perdas e danos");
+    "…o valor devido, sem prejuízo de perdas e danos");
   assert.strictEqual(await page.textContent('.pilula[data-tipo="delete"]'), "Removidas 1");
   // Legend follows the numbering option.
   assert.match(await page.textContent("#legenda-numeracao"), /comparada como texto/);

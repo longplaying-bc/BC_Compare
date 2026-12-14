@@ -292,14 +292,19 @@ def _cut(text: str, keep_end: bool = False) -> str:
 
 
 def _words(text: str, last: bool) -> str:
-    words = _clean(text).split()
+    """A few words at the end (``last``) or start of ``text``, with the
+    spacing the text has there (so "devido" + ", sem" reads "devido, sem")."""
+    text = _clean(text)
+    words = list(re.finditer(r"\S+", text))
     if not words:
         return ""
     if last:
         part = words[-_CONTEXT_WORDS:]
-        return ("…" if len(words) > len(part) else "") + " ".join(part)
+        head = "…" if len(words) > len(part) else ""
+        return head + text[part[0].start():]
     part = words[:_CONTEXT_WORDS]
-    return " ".join(part) + ("…" if len(words) > len(part) else "")
+    tail = "…" if len(words) > len(part) else ""
+    return text[:part[-1].end()] + tail
 
 
 def _hunks(op: ParaOp) -> list[dict]:
@@ -355,14 +360,21 @@ def _fragments(c, op: ParaOp | None) -> list[dict]:
             out += piece("eq", " … ")
         old, new = _cut(h["delete"]), _cut(h["insert"])
         context = not (old and new) or not re.search(r"\w", old + new)
+        # The changed text is shown trimmed; its edge spaces go to the
+        # context, which keeps the text's own spacing.
+        raw = _clean(h["delete"] or h["insert"])
+        lead = " " if raw[:1] == " " else ""
+        trail = " " if raw[-1:] == " " else ""
         if context and h["before"].strip():
-            out += piece("eq", _words(h["before"], last=True) + " ")
+            before = _words(h["before"], last=True)
+            out += piece("eq", before + ("" if before.endswith(" ") else lead))
         out += piece("del", old)
         if old and new:
             out += piece("eq", " → ")
         out += piece("ins", new)
         if context and not h["before"].strip() and h["after"].strip():
-            out += piece("eq", " " + _words(h["after"], last=False))
+            after = _words(h["after"], last=False)
+            out += piece("eq", ("" if after.startswith(" ") else trail) + after)
     if len(hunks) > _MAX_HUNKS:
         out += piece("eq", " …")
     return out

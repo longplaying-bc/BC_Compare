@@ -323,7 +323,7 @@ def test_change_list_shows_only_what_changed(tmp_path):
         ("renumber", "Cl. 15.2", "[-14.2.-] → {+15.2.+}"),
         ("replace", "Cl. 15.2", "[-30 (trinta)-] → {+45 (quarenta e cinco)+}"),
         ("renumber", "Cl. 15.3", "[-14.3.-] → {+15.3.+}"),
-        ("delete", "Cl. 15.3", "…o valor devido [-, sem prejuízo de perdas e danos-]"),
+        ("delete", "Cl. 15.3", "…o valor devido[-, sem prejuízo de perdas e danos-]"),
         ("renumber", "Cl. 16.1", "[-15.1.-] → {+16.1.+}"),
         ("insert", "Cl. 16.1", "…observando as normas {+e a legislação+}"),
     ]
@@ -356,3 +356,11 @@ def test_renumbered_clause_label_has_renumber_change_id(tmp_path):
     assert f'<span class="del" data-change="{renumber.id}">14.3.</span>' in red
     assert f'<span class="ins" data-change="{renumber.id}">15.3.</span>' in red
     assert f'<span class="del" data-change="{delete.id}">, sem prejuízo' in red
+
+
+def test_change_list_insert_after_label(tmp_path):
+    js = changes_json(_cmp(tmp_path, ["14.1. Os pagamentos serão mensais."],
+                           ["15.1. Nota: Os pagamentos serão mensais."]))
+    assert [(j["kind"], _trechos(j)) for j in js] == [
+        ("renumber", "[-14.1.-] → {+15.1.+}"),
+        ("insert", "{+Nota:+} Os pagamentos serão…")]
