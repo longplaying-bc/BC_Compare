@@ -28,6 +28,9 @@ _TOKEN_TAGS[qn("w:noBreakHyphen")] = "\u2011"
 _TOKEN_TAGS[qn("w:softHyphen")] = "\u00ad"
 _TOKEN_TAGS[qn("w:ptab")] = "\t"
 _ALT_CONTENT = "{http://schemas.openxmlformats.org/markup-compatibility/2006}AlternateContent"
+_M_NS = "http://schemas.openxmlformats.org/officeDocument/2006/math"
+# Word equations: read as one object token each.
+MATH_TAGS = (f"{{{_M_NS}}}oMathPara", f"{{{_M_NS}}}oMath")
 
 _PARSER = etree.XMLParser(resolve_entities=False, no_network=True)
 
@@ -35,6 +38,119 @@ _PARSER = etree.XMLParser(resolve_entities=False, no_network=True)
 # missing word/document.xml (KeyError), malformed XML, or a missing w:body.
 READ_ERRORS = (OSError, zipfile.BadZipFile, KeyError, etree.XMLSyntaxError,
                AttributeError)
+
+
+# --- Accepting pending revisions ----------------------------------------------
+
+# Revision records dropped when accepting: formatting changes, move ranges
+# and table cell revisions.
+FLATTEN_DROP = {qn(f"w:{t}") for t in (
+    "rPrChange", "pPrChange", "sectPrChange", "tblPrChange", "trPrChange",
+    "tcPrChange", "tblGridChange", "tblPrExChange", "numberingChange",
+    "moveFromRangeStart", "moveFromRangeEnd", "moveToRangeStart",
+    "moveToRangeEnd", "customXmlInsRangeStart", "customXmlInsRangeEnd",
+    "customXmlDelRangeStart", "customXmlDelRangeEnd",
+    "customXmlMoveFromRangeStart", "customXmlMoveFromRangeEnd",
+    "customXmlMoveToRangeStart", "customXmlMoveToRangeEnd",
+    "cellIns", "cellDel", "cellMerge")}
+_REMOVED = (qn("w:del"), qn("w:moveFrom"))
+_ADDED = (qn("w:ins"), qn("w:moveTo"))
+# Elements whose block children are paragraphs and tables of one flow.
+_FLOWS = {qn(f"w:{t}") for t in (
+    "body", "tc", "hdr", "ftr", "footnote", "endnote", "comment",
+    "txbxContent", "docPartBody")}
+# Roots of the parts that hold document content (stories, comments).
+STORY_ROOTS = {qn(f"w:{t}") for t in (
+    "document", "hdr", "ftr", "footnotes", "endnotes", "comments")}
+
+
+def _mark_removed(p: etree._Element) -> bool:
+    """Whether the paragraph mark of ``p`` is a pending deletion."""
+    rpr = p.find(f"{qn('w:pPr')}/{qn('w:rPr')}")
+    return rpr is not None and any(rpr.find(t) is not None for t in _REMOVED)
+
+
+def _row_removed(tr: etree._Element) -> bool:
+    trpr = tr.find(qn("w:trPr"))
+    return trpr is not None and any(trpr.find(t) is not None for t in _REMOVED)
+
+
+def accept_all(root: etree._Element) -> None:
+    """Accept every tracked change in ``root`` (a story part), in place, as
+    Word's Accept All does.
+
+    Rows marked deleted are removed; deleted and moved-from content is
+    removed; a paragraph whose mark is deleted joins the next paragraph of
+    its flow (it is removed when nothing is left of it); inserted and
+    moved-to content is unwrapped; property changes and the other revision
+    records are dropped. The last paragraph of a flow, a paragraph before a
+    table and one holding a section break keep their mark.
+    """
+    for el in list(root.iter(*FLATTEN_DROP)):
+        if el.getparent() is not None:
+            el.getparent().remove(el)
+    for tr in list(root.iter(qn("w:tr"))):
+        if _row_removed(tr) and tr.getparent() is not None:
+            tr.getparent().remove(tr)
+    for tbl in list(root.iter(qn("w:tbl"))):
+        if tbl.find(f".//{qn('w:tr')}") is None and tbl.getparent() is not None:
+            tbl.getparent().remove(tbl)
+    joins = [p for p in root.iter(qn("w:p")) if _mark_removed(p)]
+    for el in list(root.iter(*_REMOVED)):
+        parent = el.getparent()
+        if parent is not None and parent.tag not in (qn("w:rPr"),
+                                                     qn("w:trPr")):
+            parent.remove(el)
+    for p in joins:
+        _join_next(p)
+    for el in list(root.iter(*_REMOVED, *_ADDED)):
+        parent = el.getparent()
+        if parent is None:
+            continue
+        if parent.tag in (qn("w:rPr"), qn("w:trPr")) or el.tag in _REMOVED:
+            parent.remove(el)
+            continue
+        idx = parent.index(el)
+        for child in reversed(list(el)):
+            parent.insert(idx, child)
+        parent.remove(el)
+
+
+def _flow_of(p: etree._Element) -> etree._Element | None:
+    return next((a for a in p.iterancestors() if a.tag in _FLOWS), None)
+
+
+def _join_next(p: etree._Element) -> None:
+    """Accept the deletion of the paragraph mark of ``p``."""
+    if p.getparent() is None:
+        return
+    ppr = p.find(qn("w:pPr"))
+    flow = _flow_of(p)
+    blocks = list(_block_elements(flow)) if flow is not None else []
+    k = next((i for i, b in enumerate(blocks) if b is p), None)
+    nxt = blocks[k + 1] if k is not None and k + 1 < len(blocks) else None
+    keeps = ppr is not None and ppr.find(qn("w:sectPr")) is not None
+    if nxt is None or nxt.tag != qn("w:p") or keeps:
+        # Word keeps this mark; a paragraph left empty before a table goes.
+        if (nxt is not None and nxt.tag == qn("w:tbl") and not keeps
+                and not _has_content(p)):
+            p.getparent().remove(p)
+        return
+    content = [c for c in p if c.tag != qn("w:pPr")]
+    if _has_content(p):
+        nppr = nxt.find(qn("w:pPr"))
+        at = 1 if nppr is not None else 0
+        for child in reversed(content):
+            nxt.insert(at, child)
+    p.getparent().remove(p)
+
+
+def _has_content(p: etree._Element) -> bool:
+    """Whether ``p`` holds a run with content or an equation."""
+    for el in p.iter(qn("w:r"), *MATH_TAGS):
+        if el.tag != qn("w:r") or any(c.tag != qn("w:rPr") for c in el):
+            return True
+    return False
 
 
 def _run_tokens(r: etree._Element) -> list[Run]:
@@ -153,9 +269,16 @@ def _in_deleted(el: etree._Element) -> bool:
     return any(a.tag in (qn("w:del"), qn("w:moveFrom")) for a in el.iterancestors())
 
 
+def _in_change(el: etree._Element) -> bool:
+    """Whether ``el`` sits in a property change record (old properties)."""
+    return any(a.tag == qn("w:sectPrChange") or a.tag == qn("w:pPrChange")
+               for a in el.iterancestors())
+
+
 def _section_properties(body: etree._Element) -> list[etree._Element]:
     """w:sectPr elements in document order (paragraph-level, then final)."""
-    found = [e for e in body.iter(qn("w:sectPr")) if not _in_deleted(e)]
+    found = [e for e in body.iter(qn("w:sectPr"))
+             if not _in_deleted(e) and not _in_change(e)]
     last = body.find(qn("w:sectPr"))
     if last is not None and last in found:
         found.remove(last)
@@ -229,6 +352,9 @@ def read_docx(path: str | Path) -> Document:
     parts = load_package(path)
     xml = {name: etree.fromstring(data, _PARSER) for name, data in parts.items()
            if name.endswith((".xml", ".rels"))}
+    for part in xml.values():
+        if part.tag in STORY_ROOTS:
+            accept_all(part)
     root = xml["word/document.xml"]
     body = root.find(qn("w:body"))
     resolver = NumberingResolver(xml.get("word/numbering.xml"),

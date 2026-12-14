@@ -21,7 +21,8 @@ from pathlib import Path
 from lxml import etree
 
 from .differ import anchor_uid
-from .docx_reader import _ALT_CONTENT, _TOKEN_TAGS, _WRAPPERS
+from .docx_reader import (_ALT_CONTENT, _TOKEN_TAGS, _WRAPPERS, FLATTEN_DROP,
+                          accept_all)
 from .model import (Comment, Comparison, Document, Para, ParaOp, RowOp,
                     Segment, TableOp)
 from .numbering import NumberingResolver
@@ -49,17 +50,8 @@ _REVISION_TAGS = {qn(t) for t in _MARK_ORDER}
 # Which side of Accept/Reject a paragraph mark revision removes.
 _MARK_SIDE = {qn("w:ins"): "added", qn("w:moveTo"): "added",
               qn("w:del"): "removed", qn("w:moveFrom"): "removed"}
-# Elements dropped when accepting existing revisions: formatting changes,
-# move ranges and table cell revisions.
-_FLATTEN_DROP = {qn(f"w:{t}") for t in (
-    "rPrChange", "pPrChange", "sectPrChange", "tblPrChange", "trPrChange",
-    "tcPrChange", "tblGridChange", "tblPrExChange", "numberingChange",
-    "moveFromRangeStart", "moveFromRangeEnd", "moveToRangeStart",
-    "moveToRangeEnd", "customXmlInsRangeStart", "customXmlInsRangeEnd",
-    "customXmlDelRangeStart", "customXmlDelRangeEnd",
-    "customXmlMoveFromRangeStart", "customXmlMoveFromRangeEnd",
-    "customXmlMoveToRangeStart", "customXmlMoveToRangeEnd",
-    "cellIns", "cellDel", "cellMerge")}
+# Revision records dropped when accepting existing revisions.
+_FLATTEN_DROP = FLATTEN_DROP
 # Every element carrying a revision id (counted when choosing new ids).
 _ID_TAGS = _REVISION_TAGS | _FLATTEN_DROP
 # Special tokens copied from the original that point at parts or ids of the
@@ -137,28 +129,10 @@ def _max_revision_id(roots: Iterable[etree._Element]) -> int:
 def flatten_revisions(root: etree._Element) -> None:
     """Accept every revision already in ``root``, in place.
 
-    Inserted/moved-to content is unwrapped, deleted/moved-from content is
-    removed, formatting changes and paragraph mark/row revision marks are
-    dropped (the reader reads such paragraphs and rows as present).
+    The reader already accepts the revisions of every story part
+    (``docx_reader.accept_all``); this is a guard for copies of them.
     """
-    for el in list(root.iter(qn("w:del"), qn("w:moveFrom"))):
-        parent = el.getparent()
-        if parent is not None:
-            parent.remove(el)
-    for el in list(root.iter(qn("w:ins"), qn("w:moveTo"))):
-        parent = el.getparent()
-        if parent is None:
-            continue
-        if parent.tag in (qn("w:rPr"), qn("w:trPr")):
-            parent.remove(el)
-            continue
-        idx = parent.index(el)
-        for child in reversed(list(el)):
-            parent.insert(idx, child)
-        parent.remove(el)
-    for el in list(root.iter(*_FLATTEN_DROP)):
-        if el.getparent() is not None:
-            el.getparent().remove(el)
+    accept_all(root)
 
 
 # --- Paragraph content ----------------------------------------------------------
