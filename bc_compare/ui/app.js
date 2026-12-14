@@ -268,26 +268,15 @@
     $("total").textContent = total === 1 ? "1 no total" : total + " no total";
   }
 
+  // What changed (render.changes_json "trechos"): only the changed words,
+  // with del/ins/mov styling and a little plain context.
   function trecho(c) {
-    var d = el("div");
-    var partes;
-    if (c.kind === "insert") { partes = [["ins", c.new_text]]; }
-    else if (c.kind === "delete") { partes = [["del", c.old_text]]; }
-    else if (c.kind === "move") { partes = [["mov", c.new_text || c.old_text]]; }
-    else if (c.kind === "renumber") { partes = [["del", c.old_text], ["ins", c.new_text]]; }
-    else {
-      // Replace: old and new text on their own lines, each cut to one line.
-      [["del", c.old_text], ["ins", c.new_text]].forEach(function (p) {
-        if (p[1]) { d.appendChild(el("div", "item-trecho " + p[0], p[1])); }
-      });
-      return d;
-    }
-    d.className = "item-trecho";
-    partes.forEach(function (p) {
-      if (!p[1]) { return; }
-      if (d.childNodes.length) { d.appendChild(document.createTextNode(" ")); }
-      d.appendChild(el("span", p[0], p[1]));
+    var d = el("div", "item-trecho");
+    var classes = { del: "del", ins: "ins", mov: "mov", eq: "contexto" };
+    (c.trechos || []).forEach(function (t) {
+      d.appendChild(el("span", classes[t.tipo] || "contexto", t.texto));
     });
+    d.title = d.textContent;
     return d;
   }
 
@@ -543,6 +532,38 @@
     return total;
   }
 
+  // True when no text character or line break lies between two boundary
+  // points of the redline (number labels and headings do not count).
+  function semTexto(n1, o1, n2, o2) {
+    var r = document.createRange();
+    try {
+      r.setStart(n1, o1);
+      r.setEnd(n2, o2);
+    } catch (e) {
+      return false;
+    }
+    var w = document.createTreeWalker($("doc-redline"), NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_TEXT, {
+      acceptNode: function (n) {
+        if (n.nodeType === 1 && (n.classList.contains("num") || n.tagName === "H3")) {
+          return NodeFilter.FILTER_REJECT;
+        }
+        return NodeFilter.FILTER_ACCEPT;
+      }
+    });
+    var n;
+    while ((n = w.nextNode())) {
+      if (!r.intersectsNode(n)) { continue; }
+      if (n.nodeType === 3) {
+        var a = n === r.startContainer ? r.startOffset : 0;
+        var b = n === r.endContainer ? r.endOffset : n.data.length;
+        if (b > a) { return false; }
+      } else if (n.tagName === "BR") {
+        return false;
+      }
+    }
+    return true;
+  }
+
   function lerSelecao() {
     var sel = window.getSelection();
     if (!sel || sel.rangeCount === 0 || sel.isCollapsed) { return null; }
@@ -553,13 +574,24 @@
       return e ? e.closest("p[data-uid]") : null;
     }
     var p1 = paragrafo(r.startContainer), p2 = paragrafo(r.endContainer);
+    var ini0 = [r.startContainer, r.startOffset], fim0 = [r.endContainer, r.endOffset];
+    // A triple click ends the range at the start of the next block (or
+    // starts it at the end of the previous one): clamp to the paragraph
+    // when no counted character lies outside it.
+    if (p1 && p1 !== p2 && semTexto(p1, p1.childNodes.length, r.endContainer, r.endOffset)) {
+      p2 = p1;
+      fim0 = [p1, p1.childNodes.length];
+    } else if (p2 && p1 !== p2 && semTexto(r.startContainer, r.startOffset, p2, 0)) {
+      p1 = p2;
+      ini0 = [p2, 0];
+    }
     if (!p1 || p1 !== p2) { return { erro: MSG_UM_PARAGRAFO, rect: r.getBoundingClientRect() }; }
     var secao = p1.closest("section.story");
     if (!secao || secao.dataset.commentable !== "true") {
       return { erro: MSG_NAO_COMENTAVEL, rect: r.getBoundingClientRect() };
     }
-    var ini = deslocamento(p1, r.startContainer, r.startOffset);
-    var fim = deslocamento(p1, r.endContainer, r.endOffset);
+    var ini = deslocamento(p1, ini0[0], ini0[1]);
+    var fim = deslocamento(p1, fim0[0], fim0[1]);
     var texto = textoRedline(p1);
     fim = Math.min(fim, texto.length);
     if (fim <= ini) { return null; }  // only the clause number was selected
@@ -743,12 +775,24 @@
 
   // --- numbering option and export ----------------------------------------------
 
+  function atualizarLegenda() {
+    $("legenda-numeracao").textContent = $("manter-numeracao").checked ?
+      "A numeração automática do Word é mantida no redline" :
+      "A numeração automática das cláusulas é comparada como texto";
+  }
+
   function mudarNumeracao() {
     var a = api();
+    atualizarLegenda();
     if (!a) { return; }
+    ocupado(true, "Atualizando…");
     a.visualizar($("manter-numeracao").checked).then(function (r) {
+      ocupado(false);
       if (r && r.ok) { aplicarVistas(r.views); }
       else { mostrarErro((r && r.erro) || "Não foi possível atualizar a visualização."); }
+    }, function (err) {
+      ocupado(false);
+      mostrarErro("Erro inesperado ao atualizar a visualização: " + err);
     });
   }
 
@@ -844,6 +888,7 @@
       if (!$("tela-comparacao").hidden && estado.aba === "lado") { sincronizar("modificado"); }
     });
     atualizarZonas();
+    atualizarLegenda();
   }
 
   window.BC = { definirArquivo: definirArquivo, mostrarErro: mostrarErro };

@@ -121,8 +121,21 @@ async function selectText(page, selector, needle, endSelector, endNeedle) {
   assert.strictEqual((await page.$$("#lista .item")).length, 1);
   await page.fill("#busca", "");
 
+  // The list shows only what changed.
+  const frag = async (pred) => {
+    const c = fixture.alteracoes.find(pred);
+    return page.textContent(`#lista .item[data-id="${c.id}"] .item-trecho`);
+  };
+  assert.strictEqual(await frag((c) => c.kind === "replace" && c.new_text.includes("45 (quarenta")),
+    "30 (trinta) → 45 (quarenta e cinco)");
+  assert.strictEqual(await frag((c) => c.kind === "delete"),
+    "…o valor devido , sem prejuízo de perdas e danos");
+  assert.strictEqual(await page.textContent('.pilula[data-tipo="delete"]'), "Removidas 1");
+  // Legend follows the numbering option.
+  assert.match(await page.textContent("#legenda-numeracao"), /comparada como texto/);
+
   // Click the "30 → 45 dias" change: highlighted on both sides.
-  const prazo = fixture.alteracoes.find((c) => c.new_text.includes("45 (quarenta"));
+  const prazo = fixture.alteracoes.find((c) => c.kind === "replace" && c.new_text.includes("45 (quarenta"));
   await page.click(`#lista .item[data-id="${prazo.id}"]`);
   assert.ok(await page.$(`#doc-original .hl[data-change="${prazo.id}"]`), "original highlight");
   assert.ok(await page.$(`#doc-modificado .hl[data-change="${prazo.id}"]`), "modified highlight");
@@ -166,6 +179,13 @@ async function selectText(page, selector, needle, endSelector, endNeedle) {
   }, fixture.rtext);
   assert.deepStrictEqual(mismatches, []);
 
+  // Note references show their number; the marker glyph is not visible.
+  const nota = await page.$eval("#doc-redline sup.nota", (e) => ({
+    n: e.dataset.n, after: getComputedStyle(e, "::after").content,
+    glyph: getComputedStyle(e.firstElementChild).fontSize
+  }));
+  assert.deepStrictEqual(nota, { n: "1", after: '"1"', glyph: "0px" });
+
   // A selection across two paragraphs is refused.
   await selectText(page, `#doc-redline p[data-uid="${prazo.uid}"]`, "A CONTRATANTE",
     `#doc-redline p[data-uid="m:body:5"]`, "Em caso");
@@ -205,10 +225,23 @@ async function selectText(page, selector, needle, endSelector, endNeedle) {
   assert.strictEqual((await page.$$("#comentarios .comentario")).length, 1);
   assert.strictEqual((await page.$$("#doc-redline mark.coment")).length, 1);
 
+  // Triple click selects a whole clause: one comment over its full text.
+  const pagamentos = Object.keys(fixture.rtext).find(
+    (u) => u.startsWith("m:body:") && fixture.rtext[u].includes("Os pagamentos serão"));
+  await page.click(`#doc-redline p[data-uid="${pagamentos}"]`, { clickCount: 3 });
+  await page.waitForTimeout(50);
+  assert.strictEqual(await page.isVisible("#flutuante-aviso"), false, "triple click refused");
+  assert.strictEqual(await page.isVisible("#comentar"), true);
+  await page.click("#comentar");
+  await page.fill("#texto-comentario", "Cláusula inteira.");
+  await page.keyboard.press("Control+Enter");
+  assert.strictEqual((await page.$$("#comentarios .comentario")).length, 2);
+
   // Re-render with "Manter numeração automática": the comment mark stays.
   await page.check("#manter-numeracao");
   await page.waitForTimeout(100);
-  assert.strictEqual(await page.textContent("#doc-redline mark.coment"), trecho);
+  assert.match(await page.textContent("#legenda-numeracao"), /mantida no redline/);
+  assert.strictEqual(await page.textContent('#doc-redline mark.coment[data-comentario="1"]'), trecho);
   await page.uncheck("#manter-numeracao");
   await page.waitForTimeout(100);
 
@@ -221,12 +254,17 @@ async function selectText(page, selector, needle, endSelector, endNeedle) {
   const exp = (await page.evaluate(() => window.__calls)).find((c) => c[0] === "exportar");
   assert.strictEqual(exp[1], "Jurídico");
   assert.strictEqual(exp[2], false);
-  assert.strictEqual(exp[3].length, 1);
+  assert.strictEqual(exp[3].length, 2);
   const c = exp[3][0];
   assert.deepStrictEqual(Object.keys(c).sort(), ["end", "start", "texto", "uid"]);
   assert.strictEqual(c.uid, prazo.uid);
   assert.strictEqual(fixture.rtext[c.uid].slice(c.start, c.end), trecho);
+  const whole = exp[3][1];
+  assert.deepStrictEqual([whole.uid, whole.start, whole.end],
+    [pagamentos, 0, fixture.rtext[pagamentos].length]);
   await page.click("#banner-fechar");
+  // Keep one comment for the screenshot.
+  await page.click("#comentarios .comentario >> nth=1 >> text=Excluir");
 
   await page.click("#comentarios .comentario");
   await page.waitForTimeout(80);

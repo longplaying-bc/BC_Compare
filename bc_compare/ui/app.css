@@ -202,7 +202,11 @@ mark.coment.ativo { background: #FCD34D; }
 .item-tipo[data-tipo="renumber"] { color: var(--texto); }
 .item-corpo { min-width: 0; flex: 1; }
 .item-local { font-size: 12px; color: var(--suave); }
-.item-trecho { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.item-trecho {
+  overflow: hidden; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2;
+  overflow-wrap: anywhere;
+}
+.item-trecho .contexto { color: var(--suave); }
 .lista-vazia { padding: 16px; color: var(--suave); font-size: 13px; }
 .lateral-rodape {
   padding: 10px 16px; border-top: 1px solid var(--borda-clara);
@@ -282,6 +286,15 @@ mark.coment.ativo { background: #FCD34D; }
 .documento .num { margin-right: .5em; }
 .documento .tab { display: inline-block; min-width: 2em; }
 .documento .obj { color: #9CA3AF; }
+/* Invisible marks (field characters): still one character for offsets. */
+.documento .obj.oculto { font-size: 0; }
+/* Note references: the number is generated content, the marker hidden. */
+.documento sup.nota { color: inherit; font-size: .75em; line-height: 0; }
+.documento sup.nota > span { font-size: 0; }
+.documento sup.nota::after { content: attr(data-n); }
+/* Old and new text of a replacement apart ("14.1. 15.1."), without
+   adding characters to the text. */
+.documento .del + .ins, .documento .movdel + .mov { margin-left: .25em; }
 .documento .story h3 {
   margin: 24px 0 10px; padding-top: 10px; border-top: 1px solid var(--borda-clara);
   font-family: var(--ui); font-size: 11px; font-weight: 600; color: var(--suave);
