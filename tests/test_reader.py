@@ -77,7 +77,7 @@ def test_reads_table_cells(tmp_path):
     assert isinstance(table, Table)
     assert table.rows[1].cells[0][0].text == "C"
     assert table.rows[1].cells[0][0].uid == "body:t0r1c0p0"
-    assert table.rows[1].text == "C␟D"
+    assert [[p.text for p in c] for c in table.rows[1].cells] == [["C"], ["D"]]
     assert blocks[1].uid == "body:0"
 
 

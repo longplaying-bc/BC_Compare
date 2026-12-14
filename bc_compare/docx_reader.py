@@ -1,6 +1,8 @@
 """Read a .docx into the model. Existing revisions are read as accepted."""
 from __future__ import annotations
 
+import copy
+import hashlib
 import zipfile
 from pathlib import Path
 
@@ -8,7 +10,7 @@ from lxml import etree
 
 from .numbering import NumberingResolver
 from .model import Block, Document, Para, Row, Run, Story, Table
-from .ooxml import NS, load_package, qn
+from .ooxml import NS, load_package, qn, rels_part_name, resolve_target
 
 OBJECT = "￼"
 
@@ -153,7 +155,91 @@ def _has_content(p: etree._Element) -> bool:
     return False
 
 
-def _run_tokens(r: etree._Element) -> list[Run]:
+# --- Object tokens ---------------------------------------------------------------
+
+_R_PREFIX = "{%s}" % NS["r"]
+_O_RELID = "{urn:schemas-microsoft-com:office:office}relid"
+# Attributes that differ between two saves of the same object (drawing and
+# shape ids and names, revision session ids): left out of the content key.
+_VOLATILE = {"id", "name", "anchorId", "editId", "paraId", "textId",
+             "ObjectID", "ShapeID", "spid"}
+# Tokens compared by their position only: what they point at is compared on
+# its own (notes) or not at all (comments).
+_UNKEYED = {qn("w:footnoteReference"), qn("w:endnoteReference"),
+            qn("w:commentReference")}
+_CHART = "{http://schemas.openxmlformats.org/drawingml/2006/chart}chart"
+_BLIP = "{http://schemas.openxmlformats.org/drawingml/2006/main}blip"
+_IMAGEDATA = "{urn:schemas-microsoft-com:vml}imagedata"
+_OLE = "{urn:schemas-microsoft-com:office:office}OLEObject"
+
+
+def is_rel_attr(name: str) -> bool:
+    """Whether an attribute holds a relationship id of its part."""
+    return name.startswith(_R_PREFIX) or name == _O_RELID
+
+
+class ObjectKeys:
+    """Content keys of the object tokens of one part: the object's XML
+    without volatile ids, plus the bytes of the parts it points at."""
+
+    def __init__(self, parts: dict[str, bytes],
+                 xml: dict[str, etree._Element], part: str):
+        self.parts = parts
+        self.rels: dict[str, tuple[bool, str]] = {}
+        rels = xml.get(rels_part_name(part))
+        for rel in rels if rels is not None else []:
+            target = rel.get("Target") or ""
+            external = rel.get("TargetMode") == "External"
+            self.rels[rel.get("Id")] = (
+                external, target if external else resolve_target(part, target))
+
+    def key(self, el: etree._Element) -> str:
+        h = hashlib.sha1()
+        el = copy.deepcopy(el)
+        for sub in el.iter():
+            if not isinstance(sub.tag, str):
+                continue
+            for name in list(sub.attrib):
+                local = etree.QName(name).localname
+                if is_rel_attr(name):
+                    external, target = self.rels.get(sub.get(name),
+                                                     (True, ""))
+                    h.update(target.encode() if external
+                             else self.parts.get(target, b""))
+                    del sub.attrib[name]
+                elif local in _VOLATILE or local.startswith("rsid"):
+                    del sub.attrib[name]
+        h.update(etree.tostring(el, method="c14n"))
+        return OBJECT + "{" + h.hexdigest()[:16] + "}"
+
+
+def object_label(el: etree._Element) -> str:
+    """What the change list shows for an object token ("" for none)."""
+    if el.tag in MATH_TAGS:
+        return "[equação]"
+    if el.tag == qn("w:sym"):
+        return "[símbolo]"
+    if el.tag in (qn("w:drawing"), qn("w:pict"), qn("w:object"),
+                  _ALT_CONTENT):
+        tags = {e.tag for e in el.iter()}
+        if _CHART in tags:
+            return "[gráfico]"
+        if _OLE not in tags and (_BLIP in tags or _IMAGEDATA in tags):
+            return "[imagem]"
+        return "[objeto]"
+    return ""
+
+
+def _object_run(text: str, rpr, holder: etree._Element, el: etree._Element,
+                keys: ObjectKeys | None) -> Run:
+    key = None
+    if keys is not None and text == OBJECT and el.tag not in _UNKEYED:
+        key = keys.key(el)
+    return Run(text, rpr, special=holder, key=key, label=object_label(el))
+
+
+def _run_tokens(r: etree._Element, keys: ObjectKeys | None = None
+                ) -> list[Run]:
     rpr = r.find(qn("w:rPr"))
     runs: list[Run] = []
     for child in r:
@@ -164,26 +250,31 @@ def _run_tokens(r: etree._Element) -> list[Run]:
             else:
                 runs.append(Run(text, rpr))
         elif child.tag in _TOKEN_TAGS:
-            runs.append(Run(_TOKEN_TAGS[child.tag], rpr, special=r))
+            runs.append(_object_run(_TOKEN_TAGS[child.tag], rpr, r, child,
+                                    keys))
         elif child.tag == _ALT_CONTENT:
-            runs.append(Run(OBJECT, rpr, special=r))
+            runs.append(_object_run(OBJECT, rpr, r, child, keys))
     return runs
 
 
-def _collect_runs(parent: etree._Element) -> list[Run]:
+def _collect_runs(parent: etree._Element, keys: ObjectKeys | None = None
+                  ) -> list[Run]:
     runs: list[Run] = []
     for child in parent:
         if child.tag == qn("w:r"):
-            runs.extend(_run_tokens(child))
+            runs.extend(_run_tokens(child, keys))
         elif child.tag in _WRAPPERS:
-            runs.extend(_collect_runs(child))
+            runs.extend(_collect_runs(child, keys))
+        elif child.tag in MATH_TAGS:
+            runs.append(_object_run(OBJECT, None, child, child, keys))
         # everything else (w:del, w:moveFrom, w:pPr, bookmarks, ...) is ignored
     return runs
 
 
-def _read_para(p: etree._Element, uid: str) -> Para:
+def _read_para(p: etree._Element, uid: str,
+               keys: ObjectKeys | None = None) -> Para:
     style = p.find(f"{qn('w:pPr')}/{qn('w:pStyle')}")
-    return Para(uid=uid, runs=_collect_runs(p), element=p,
+    return Para(uid=uid, runs=_collect_runs(p, keys), element=p,
                 style=style.get(qn("w:val")) if style is not None else None)
 
 
@@ -234,14 +325,16 @@ def _cell_paragraphs(parent: etree._Element):
 class _StoryReader:
     """Reads the blocks of one story; numbers paragraphs if given a resolver."""
 
-    def __init__(self, key: str, resolver: NumberingResolver | None):
+    def __init__(self, key: str, resolver: NumberingResolver | None,
+                 keys: ObjectKeys | None = None):
         self.key = key
         self.resolver = resolver
+        self.keys = keys
         self.n_para = 0
         self.n_table = 0
 
     def _para(self, p: etree._Element, uid: str) -> Para:
-        para = _read_para(p, uid)
+        para = _read_para(p, uid, self.keys)
         if self.resolver is not None:
             para.number = self.resolver.label(p)
         return para
@@ -310,7 +403,7 @@ _TYPE_LABELS = {"default": "", "first": " (primeira página)",
                 "even": " (páginas pares)"}
 
 
-def _header_footer_stories(body, xml, rels) -> list[Story]:
+def _header_footer_stories(body, xml, rels, parts) -> list[Story]:
     stories: list[Story] = []
     seen: set[tuple[str, str]] = set()
     for si, sect in enumerate(_section_properties(body)):
@@ -329,11 +422,13 @@ def _header_footer_stories(body, xml, rels) -> list[Story]:
                 root = xml[part]
                 stories.append(Story(
                     key=key, label=label + suffix, part_name=part,
-                    blocks=_StoryReader(key, None).read(root), element=root))
+                    blocks=_StoryReader(key, None, ObjectKeys(
+                        parts, xml, part)).read(root), element=root))
     return stories
 
 
-def _note_stories(body, xml, rels, kind: str, label: str) -> list[Story]:
+def _note_stories(body, xml, rels, parts, kind: str, label: str
+                  ) -> list[Story]:
     rel_suffix = f"/{kind}s"
     part = next((rels[r.get("Id")] for r in xml["word/_rels/document.xml.rels"]
                  if r.get("Type", "").endswith(rel_suffix)
@@ -345,6 +440,7 @@ def _note_stories(body, xml, rels, kind: str, label: str) -> list[Story]:
              if n.get(qn("w:type")) in (None, "normal")}
     stories: list[Story] = []
     seen: set[str] = set()
+    keys = ObjectKeys(parts, xml, part)
     for ref in body.iter(qn(f"w:{kind}Reference")):
         nid = ref.get(qn("w:id"))
         if nid not in notes or nid in seen or _in_deleted(ref):
@@ -354,7 +450,7 @@ def _note_stories(body, xml, rels, kind: str, label: str) -> list[Story]:
         key = f"{kind}:{n}"
         stories.append(Story(
             key=key, label=f"{label} {n}", part_name=part,
-            blocks=_StoryReader(key, None).read(notes[nid]),
+            blocks=_StoryReader(key, None, keys).read(notes[nid]),
             element=notes[nid]))
     return stories
 
@@ -382,10 +478,11 @@ def read_docx(path: str | Path) -> Document:
     rels = _resolve_rels(xml)
     stories = {"body": Story(
         key="body", label="Corpo", part_name="word/document.xml",
-        blocks=_StoryReader("body", resolver).read(body), element=body)}
-    extra = _header_footer_stories(body, xml, rels)
-    extra += _note_stories(body, xml, rels, "footnote", "Nota de rodapé")
-    extra += _note_stories(body, xml, rels, "endnote", "Nota de fim")
+        blocks=_StoryReader("body", resolver, ObjectKeys(
+            parts, xml, "word/document.xml")).read(body), element=body)}
+    extra = _header_footer_stories(body, xml, rels, parts)
+    extra += _note_stories(body, xml, rels, parts, "footnote", "Nota de rodapé")
+    extra += _note_stories(body, xml, rels, parts, "endnote", "Nota de fim")
     for st in extra:
         stories[st.key] = st
     return Document(path=path, parts=parts, xml=xml, stories=stories)

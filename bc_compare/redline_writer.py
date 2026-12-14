@@ -13,6 +13,7 @@ accepted first, so the output never nests our revisions inside older ones.
 from __future__ import annotations
 
 import copy
+import posixpath
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -22,11 +23,13 @@ from lxml import etree
 
 from .differ import anchor_uid
 from .docx_reader import (_ALT_CONTENT, _TOKEN_TAGS, _WRAPPERS, FLATTEN_DROP,
-                          accept_all, row_cells, table_rows)
+                          MATH_TAGS, accept_all, is_rel_attr, row_cells,
+                          table_rows)
 from .model import (Comment, Comparison, Document, Para, ParaOp, RowOp,
                     Segment, TableOp)
 from .numbering import NumberingResolver
-from .ooxml import CONTENT_TYPES, NS, qn, save_package
+from .ooxml import (CONTENT_TYPES, NS, qn, rels_part_name, resolve_target,
+                    save_package)
 
 BODY_PART = "word/document.xml"
 BODY_RELS = "word/_rels/document.xml.rels"
@@ -83,6 +86,10 @@ _PPR_ORDER = [qn(f"w:{t}") for t in (
     "suppressOverlap", "jc", "textDirection", "textAlignment",
     "textboxTightWrap", "outlineLvl", "divId", "cnfStyle", "rPr", "sectPr",
     "pPrChange")]
+
+
+# Shown, deleted, in place of a deleted object whose parts cannot be copied.
+REMOVED_OBJECT = "[objeto removido]"
 
 
 class CommentError(ValueError):
@@ -199,6 +206,10 @@ def index_runs(para: Para, emap: dict | None = None) -> RunIndex:
                     sequence.append(tokens[-1])
             elif child.tag in _WRAPPERS:
                 walk(child)
+            elif child.tag in MATH_TAGS:  # an equation: one token, no w:r
+                tokens.append(RunSource(get(child), [get(child)]))
+                specials.append(True)
+                sequence.append(tokens[-1])
 
     walk(para.element)
     if len(tokens) != len(para.runs):
@@ -247,14 +258,16 @@ def _references_original(el: etree._Element) -> bool:
 
 
 def _run(rpr: etree._Element | None, child: etree._Element,
-         deleted: bool, note_ids: dict[tuple[str, str], str] | None = None
-         ) -> etree._Element | None:
+         deleted: bool, note_ids: dict[tuple[str, str], str] | None = None,
+         imported: bool = False) -> etree._Element | None:
     """A new ``w:r`` with a copy of ``rpr`` and of one run child; in deleted
     content w:t/w:instrText become w:delText/w:delInstrText.
 
     Deleted content comes from the original: a footnote/endnote reference
     is pointed at the redline's note through ``note_ids`` ((kind, original
-    id) -> id), other references to the original package are left out.
+    id) -> id), other references to the original package are left out
+    unless ``imported`` (already re-pointed into the redline, see
+    ``_Media``).
     """
     new_id = None
     if deleted and child.tag in _NOTE_REF_TAGS:
@@ -262,8 +275,10 @@ def _run(rpr: etree._Element | None, child: etree._Element,
             (_NOTE_REF_TAGS[child.tag], child.get(qn("w:id"))))
         if new_id is None:
             return None
-    elif deleted and _references_original(child):
+    elif deleted and not imported and _references_original(child):
         return None
+    if child.tag in MATH_TAGS:
+        return copy.deepcopy(child)  # equations sit beside runs, not in one
     r = etree.Element(qn("w:r"))
     rpr = _clean_rpr(rpr)
     if rpr is not None:
@@ -293,9 +308,10 @@ def _text_runs(text: str, rpr: etree._Element | None, deleted: bool
 
 
 def _iter_runs(parent: etree._Element):
-    """The ``w:r`` children of ``parent``, through inline wrappers."""
+    """The ``w:r`` children (and equations) of ``parent``, through inline
+    wrappers."""
     for child in list(parent):
-        if child.tag == qn("w:r"):
+        if child.tag == qn("w:r") or child.tag in MATH_TAGS:
             yield child
         elif child.tag in _WRAPPERS:
             yield from _iter_runs(child)
@@ -414,10 +430,11 @@ _RUN_CONTAINERS = _WRAPPERS | {qn("w:del"), qn("w:moveFrom")}
 
 
 def _walk_runs(parent: etree._Element):
-    """Every ``w:r`` of a paragraph in reading order, through wrappers and
-    revisions (not into runs: a run's own content is never a paragraph's)."""
+    """Every ``w:r`` (and equation) of a paragraph in reading order, through
+    wrappers and revisions (not into runs: a run's own content is never a
+    paragraph's)."""
     for child in parent:
-        if child.tag == qn("w:r"):
+        if child.tag == qn("w:r") or child.tag in MATH_TAGS:
             yield child
         elif child.tag in _RUN_CONTAINERS:
             yield from _walk_runs(child)
@@ -442,8 +459,13 @@ class ParagraphWriter:
 
     def __init__(self, rev: Revisions, numbering: Numbering | None = None,
                  note_ids: dict[tuple[str, str], str] | None = None,
-                 comments: dict[int, list[tuple[int, Comment]]] | None = None):
+                 comments: dict[int, list[tuple[int, Comment]]] | None = None,
+                 media: _Media | None = None):
         self.rev = rev
+        # Copies the parts deleted objects point at; ``dest_part`` is the
+        # redline part being written (whose relationships they get).
+        self.media = media
+        self.dest_part = BODY_PART
         self.numbering = numbering
         self.note_ids = note_ids if note_ids is not None else {}
         # Comments to anchor, by paragraph op (``id(op)``), with output ids;
@@ -466,7 +488,7 @@ class ParagraphWriter:
         deleted = seg.kind == "delete"
         out: list[etree._Element | None] = []
         if src is not None and first:
-            out += [_run(r.find(qn("w:rPr")), c, deleted, self.note_ids)
+            out += [self._copy_run(r.find(qn("w:rPr")), c, deleted)
                     for r, c in src.before]
         if seg.run.special is None:
             t = etree.Element(qn("w:t"))
@@ -474,7 +496,7 @@ class ParagraphWriter:
             t.set(_XML_SPACE, "preserve")
             out.append(_run(seg.run.rpr, t, deleted))
         elif src is not None:
-            r = _run(seg.run.rpr, src.kids[0], deleted, self.note_ids)
+            r = self._copy_run(seg.run.rpr, src.kids[0], deleted)
             if r is None:
                 # A reference to the original package, left out: keep an
                 # empty placeholder so comment offsets still count it.
@@ -484,9 +506,38 @@ class ParagraphWriter:
                 self.synthetic[id(r)] = (r, 0)
             out.append(r)
         if src is not None and last:
-            out += [_run(r.find(qn("w:rPr")), c, deleted, self.note_ids)
+            out += [self._copy_run(r.find(qn("w:rPr")), c, deleted)
                     for r, c in src.after]
         return [r for r in out if r is not None]
+
+    def _copy_run(self, rpr: etree._Element | None, child: etree._Element,
+                  deleted: bool) -> etree._Element | None:
+        """``_run`` for a run child of a source paragraph. A deleted object
+        that points at parts of the original package (image, chart...) gets
+        copies of them; when that is not possible it becomes a visible
+        deleted "[objeto removido]" (counted as its one character)."""
+        if not deleted or self.media is None:
+            return _run(rpr, child, deleted, self.note_ids)
+        if child.tag in _ORIG_REF_TAGS or not _references_original(child):
+            r = _run(rpr, child, deleted, self.note_ids)
+        else:
+            dup = copy.deepcopy(child)
+            if self.media.import_refs(dup, child, self.dest_part):
+                r = _run(rpr, dup, deleted, imported=True)
+            else:
+                t = etree.Element(qn("w:delText"))
+                t.text = REMOVED_OBJECT
+                t.set(_XML_SPACE, "preserve")
+                r = etree.Element(qn("w:r"))
+                rpr = _clean_rpr(rpr)
+                if rpr is not None:
+                    r.append(rpr)
+                r.append(t)
+                self.synthetic[id(r)] = (r, 1)
+                return r
+        if r is not None:
+            self.media.fresh_ids(r)
+        return r
 
     def write_runs(self, p: etree._Element, segments: Sequence[Segment],
                    mod: RunIndex | None, orig: RunIndex | None,
@@ -656,6 +707,8 @@ class ParagraphWriter:
         """Characters of redline text in one written run."""
         if id(r) in self.synthetic:
             return self.synthetic[id(r)][1]
+        if r.tag in MATH_TAGS:
+            return 1
         return sum(self._child_length(el) for el in r)
 
     @staticmethod
@@ -1088,6 +1141,7 @@ def _deleted_row(row: RowOp, writer: ParagraphWriter) -> etree._Element:
     """
     tr = copy.deepcopy(row.orig.element)
     flatten_revisions(tr)
+    _strip_paragraph_ids(tr)
     for tc, ops in zip(row_cells(tr), row.cells):
         for child in list(tc):
             if child.tag != qn("w:tcPr"):
@@ -1110,6 +1164,7 @@ def write_table(op: TableOp, emap: dict[etree._Element, etree._Element],
     else:
         tbl = new = copy.deepcopy(op.orig.element)
         flatten_revisions(tbl)
+        _strip_paragraph_ids(tbl)
         for child in list(tbl):  # rows, also those in content controls
             if child.tag not in (qn("w:tblPr"), qn("w:tblGrid")):
                 tbl.remove(child)
@@ -1223,6 +1278,195 @@ class _Package:
         override.set("PartName", f"/{name}")
         override.set("ContentType", _NOTE_CT.format(kind))
         return root
+
+
+# --- Objects of deleted content ------------------------------------------------
+
+_WP_DOCPR = ("{http://schemas.openxmlformats.org/drawingml/2006/"
+             "wordprocessingDrawing}docPr")
+_W14 = "http://schemas.microsoft.com/office/word/2010/wordml"
+_W14_IDS = (f"{{{_W14}}}paraId", f"{{{_W14}}}textId")
+_RELS_CT = "application/vnd.openxmlformats-package.relationships+xml"
+
+
+def _strip_paragraph_ids(el: etree._Element) -> None:
+    """Drop w14:paraId/w14:textId from a copy of original content (they
+    must be unique in the redline)."""
+    for sub in el.iter():
+        if isinstance(sub.tag, str):
+            for name in _W14_IDS:
+                sub.attrib.pop(name, None)
+
+
+class _Media:
+    """Copies the parts that deleted objects of the original point at
+    (images, charts and their own parts) into the redline package, under
+    new names, relationship ids and content types."""
+
+    def __init__(self, orig: Document, pkg: _Package):
+        self.orig = orig
+        self.pkg = pkg
+        self.part_of = {id(root): name for name, root in orig.xml.items()}
+        self.copied: dict[str, str | None] = {}  # original part -> new part
+        self.binary: dict[str, bytes] = {}  # new parts not parsed as XML
+        self._rels: dict[tuple, str] = {}  # (dest part, rel) -> new id
+        self._doc_id: int | None = None
+        orig_types = orig.xml.get(CONTENT_TYPES)
+        self._overrides = {} if orig_types is None else {
+            o.get("PartName", "").lstrip("/"): o.get("ContentType")
+            for o in orig_types if o.tag == f"{{{_CT_NS}}}Override"}
+        self._defaults = {} if orig_types is None else {
+            d.get("Extension", "").lower(): d.get("ContentType")
+            for d in orig_types if d.tag == f"{{{_CT_NS}}}Default"}
+
+    # -- ids --
+
+    def fresh_ids(self, el: etree._Element) -> None:
+        """Give the drawings of copied original content new wp:docPr ids
+        and drop their paragraph ids."""
+        for docpr in el.iter(_WP_DOCPR):
+            if self._doc_id is None:
+                used = [int(d.get("id")) for root in self.pkg.mod.xml.values()
+                        for d in root.iter(_WP_DOCPR)
+                        if (d.get("id") or "").isdigit()]
+                self._doc_id = max(used + [0])
+            self._doc_id += 1
+            docpr.set("id", str(self._doc_id))
+        _strip_paragraph_ids(el)
+
+    # -- parts --
+
+    def _taken(self, name: str) -> bool:
+        return (name in self.pkg.mod.parts or name in self.pkg.roots
+                or name in self.binary)
+
+    def _rels_root(self, part: str) -> etree._Element:
+        name = rels_part_name(part)
+        root = self.pkg.plain_part(name)
+        if root is None:
+            root = etree.Element(f"{{{_REL_NS}}}Relationships",
+                                 nsmap={None: _REL_NS})
+            self.pkg.roots[name] = root
+        return root
+
+    def _content_type(self, src: str, new: str) -> bool:
+        """Register the content type of the copy ``new`` of ``src``."""
+        types = self.pkg.plain_part(CONTENT_TYPES)
+        if types is None:
+            return False
+        ct = self._overrides.get(src)
+        ext = posixpath.splitext(new)[1].lstrip(".").lower()
+        if ct is None:
+            ct = self._defaults.get(ext)
+            if ct is None:
+                return False
+            have = {d.get("Extension", "").lower(): d.get("ContentType")
+                    for d in types if d.tag == f"{{{_CT_NS}}}Default"}
+            if have.get(ext) == ct:
+                return True
+            if ext not in have:
+                default = etree.Element(f"{{{_CT_NS}}}Default")
+                default.set("Extension", ext)
+                default.set("ContentType", ct)
+                types.insert(0, default)
+                return True
+        override = etree.SubElement(types, f"{{{_CT_NS}}}Override")
+        override.set("PartName", "/" + new)
+        override.set("ContentType", ct)
+        return True
+
+    def copy_part(self, src: str) -> str | None:
+        """The redline's copy of the original part ``src`` (made once, with
+        the parts its own relationships point at), or None."""
+        if src in self.copied:
+            return self.copied[src]
+        if src not in self.orig.parts or src.endswith(".rels"):
+            return None
+        folder, base = posixpath.split(src)
+        new = next(n for n in (posixpath.join(folder, f"bc{k}_{base}")
+                               for k in range(1, len(self.binary) + 2
+                                              + len(self.pkg.mod.parts)))
+                   if not self._taken(n))
+        self.copied[src] = new
+        self.binary[new] = self.orig.parts[src]
+        ok = self._content_type(src, new)
+        src_rels = self.orig.xml.get(rels_part_name(src))
+        if ok and src_rels is not None:
+            rels = etree.Element(f"{{{_REL_NS}}}Relationships",
+                                 nsmap={None: _REL_NS})
+            for rel in src_rels:
+                dup = etree.SubElement(rels, f"{{{_REL_NS}}}Relationship",
+                                       attrib=dict(rel.attrib))
+                if rel.get("TargetMode") == "External":
+                    continue
+                target = self.copy_part(resolve_target(src,
+                                                       rel.get("Target", "")))
+                if target is None:
+                    ok = False
+                    break
+                dup.set("Target", posixpath.relpath(target, folder or "."))
+            self.pkg.roots[rels_part_name(new)] = rels
+        if not ok:
+            self.copied[src] = None
+            del self.binary[new]
+            self.pkg.roots.pop(rels_part_name(new), None)
+            return None
+        return new
+
+    def import_refs(self, dup: etree._Element, src: etree._Element,
+                    dest: str) -> bool:
+        """Point the relationship ids in ``dup`` (a copy of the original
+        element ``src``) at copies in the redline part ``dest``; False when
+        some reference cannot be carried over."""
+        part = self.part_of.get(id(src.getroottree().getroot()))
+        if part is None:
+            return False
+        src_rels = self.orig.xml.get(rels_part_name(part))
+        by_id = {} if src_rels is None else {r.get("Id"): r for r in src_rels}
+        for sub in dup.iter():
+            if not isinstance(sub.tag, str):
+                continue
+            if sub.tag in _ORIG_REF_TAGS:
+                return False
+            for name in list(sub.attrib):
+                if not is_rel_attr(name):
+                    continue
+                rel = by_id.get(sub.get(name))
+                if rel is None:
+                    return False
+                rid = self._relationship(rel, part, dest)
+                if rid is None:
+                    return False
+                sub.set(name, rid)
+        return True
+
+    def _relationship(self, rel: etree._Element, part: str, dest: str
+                      ) -> str | None:
+        """Id of a relationship of ``dest`` like ``rel`` (of the original
+        ``part``), with its target copied; added once."""
+        external = rel.get("TargetMode") == "External"
+        if external:
+            target = rel.get("Target", "")
+        else:
+            new = self.copy_part(resolve_target(part, rel.get("Target", "")))
+            if new is None:
+                return None
+            target = posixpath.relpath(new, posixpath.dirname(dest) or ".")
+        key = (dest, rel.get("Type"), target, external)
+        if key in self._rels:
+            return self._rels[key]
+        rels = self._rels_root(dest)
+        ids = {r.get("Id") for r in rels}
+        rid = next(f"rIdBC{k}" for k in range(1, len(ids) + 2)
+                   if f"rIdBC{k}" not in ids)
+        new_rel = etree.SubElement(rels, f"{{{_REL_NS}}}Relationship")
+        new_rel.set("Id", rid)
+        new_rel.set("Type", rel.get("Type", ""))
+        new_rel.set("Target", target)
+        if external:
+            new_rel.set("TargetMode", "External")
+        self._rels[key] = rid
+        return rid
 
 
 def _plan_notes(cmp: Comparison, pkg: _Package
@@ -1436,11 +1680,14 @@ def write_redline(cmp: Comparison, out_path: str | Path, *,
                     start=_max_revision_id(others) + 1)
     planned = _plan_comments(cmp, comments, _existing_comment_ids(mod),
                              targets)
+    media = _Media(cmp.original, pkg)
     writer = ParagraphWriter(
         rev, Numbering(cmp.original, mod, keep_auto_numbering), note_ids,
-        planned)
+        planned, media)
+    part_of = {id(root): name for name, root in pkg.roots.items()}
     for key, ops in cmp.stories.items():
         if key in targets:
+            writer.dest_part = part_of[id(targets[key].getroottree().getroot())]
             write_story(ops, targets[key], pkg.emap, writer)
     for root in pkg.roots.values():
         writer.drop_placeholders(root)
@@ -1455,6 +1702,7 @@ def write_redline(cmp: Comparison, out_path: str | Path, *,
                           }.values():
             fix_final_marks(container)
 
+    parts.update(media.binary)
     for name, root in pkg.roots.items():
         parts[name] = etree.tostring(root, xml_declaration=True,
                                      encoding="UTF-8", standalone=True)

@@ -12,13 +12,22 @@ from lxml import etree
 class Run:
     """A stretch of text with one formatting, or a single non-text token.
 
-    ``special`` is the source ``w:r`` for non-text tokens; such runs have
-    ``text`` of "\\t" (tab), "\\n" (br/cr) or "\\ufffc" (footnote reference,
-    drawing, field char, object, symbol...).
+    ``special`` is the source ``w:r`` for non-text tokens (for an equation,
+    the m:oMath/m:oMathPara element itself); such runs have ``text`` of
+    "\\t" (tab), "\\n" (br/cr) or "\\ufffc" (footnote reference, drawing,
+    field char, object, symbol, equation...). An object token compares by
+    ``key`` ("\\ufffc" + a digest of its content) when it has one, and is
+    named by ``label`` ("[imagem]"...) in the change list.
     """
     text: str
     rpr: etree._Element | None
     special: etree._Element | None = None
+    key: str | None = None
+    label: str = ""
+
+    @property
+    def compare_text(self) -> str:
+        return self.key if self.key is not None else self.text
 
 
 @dataclass
@@ -33,17 +42,23 @@ class Para:
     def text(self) -> str:
         return "".join(r.text for r in self.runs)
 
+    @property
+    def compare_text(self) -> str:
+        """The text with each object token replaced by its content key."""
+        return "".join(r.compare_text for r in self.runs)
+
+    @property
+    def display_text(self) -> str:
+        """The text with each object token replaced by its label."""
+        return "".join(r.label if r.special is not None and r.label
+                       else r.text for r in self.runs)
+
 
 @dataclass
 class Row:
     uid: str
     cells: list[list[Para]]
     element: etree._Element
-
-    @property
-    def text(self) -> str:
-        return "␟".join(
-            "\n".join(p.text for p in cell) for cell in self.cells)
 
 
 @dataclass

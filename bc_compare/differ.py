@@ -41,7 +41,9 @@ def _para_tokens(para: Para) -> tuple[list[str], list[int], set[int]]:
     indexes of tokens that are special runs.
 
     Special runs (tab, break, footnote reference...) always form a token of
-    their own, so a token never spans a special run boundary.
+    their own, so a token never spans a special run boundary. An object's
+    token is its content key, so two different images never match; its
+    offset still counts the one character of its text.
     """
     tokens: list[str] = []
     starts: list[int] = []
@@ -62,7 +64,7 @@ def _para_tokens(para: Para) -> tuple[list[str], list[int], set[int]]:
             flush(pos)
             if run.text:
                 specials.add(len(tokens))
-                tokens.append(run.text)
+                tokens.append(run.compare_text)
                 starts.append(pos)
         else:
             chunk += run.text
@@ -239,7 +241,7 @@ def diff_para(orig: Para | None, mod: Para | None, *,
         return _whole(mod, "insert")
     if mod is None:
         return _whole(orig, "delete")
-    if orig.text == mod.text:
+    if orig.compare_text == mod.compare_text:
         return _whole(mod, "equal")
 
     tk_o, tk_m = _para_tokens(orig), _para_tokens(mod)
@@ -280,7 +282,7 @@ def _norm(text: str) -> str:
 
 
 def _row_body(row: Row) -> str:
-    return _CELL_JOIN.join(_PARA_JOIN.join(_norm(p.text) for p in cell)
+    return _CELL_JOIN.join(_PARA_JOIN.join(_norm(p.compare_text) for p in cell)
                            for cell in row.cells)
 
 
@@ -292,7 +294,7 @@ def _block_key(block: Block) -> str:
     """Alignment key; the numbering label is not part of Para.text."""
     if isinstance(block, Table):
         return "T" + "␞".join(_row_body(r) for r in block.rows)
-    return "P" + _norm(block.text)
+    return "P" + _norm(block.compare_text)
 
 
 def _words(key: str) -> list[str]:
@@ -722,6 +724,23 @@ def _clean(text: str) -> str:
     return text.replace("￼", "").replace("\t", " ").replace("\n", " ")
 
 
+def _shown(para: Para, start: int = 0) -> tuple[str, int]:
+    """The paragraph's text with objects named ("[imagem]"), and where the
+    character at ``start`` of its text lands in it."""
+    out: list[str] = []
+    pos = 0
+    shown_start = None
+    for run in para.runs:
+        if shown_start is None and pos + len(run.text) > start:
+            shown_start = sum(map(len, out)) + (
+                start - pos if run.special is None else 0)
+        out.append(run.label if run.special is not None and run.label
+                   else run.text)
+        pos += len(run.text)
+    text = "".join(out)
+    return text, len(text) if shown_start is None else shown_start
+
+
 def _snippet(text: str, start: int = 0) -> str:
     """At most SNIPPET_MAX characters of ``text``, around ``start``."""
     if len(text) <= SNIPPET_MAX:
@@ -858,8 +877,8 @@ class _ChangeCollector:
         if kind is not None:
             s_o, s_m = _first_change(op.segments, label_segments(op))
             cid = self._add(kind, op,
-                            _snippet(op.orig.text, s_o) if op.orig else "",
-                            _snippet(op.mod.text, s_m) if op.mod else "")
+                            _snippet(*_shown(op.orig, s_o)) if op.orig else "",
+                            _snippet(*_shown(op.mod, s_m)) if op.mod else "")
             if op.op == "move_to":
                 self.move_change[op.move_id] = cid
             ids.append(cid)
@@ -885,7 +904,7 @@ class _ChangeCollector:
             self._track(p)
         if not paras or all(_is_blank(p) for p in paras):
             return
-        text = " | ".join("\n".join(p.text for p in cell)
+        text = " | ".join("\n".join(p.display_text for p in cell)
                           for cell in (row.orig or row.mod).cells)
         old, new = (text, "") if row.op == "delete" else ("", text)
         cid = self._add(row.op, paras[0], _snippet(old), _snippet(new))

@@ -307,6 +307,13 @@ def _words(text: str, last: bool) -> str:
     return text[:part[-1].end()] + tail
 
 
+def _shown(s) -> str:
+    """A segment's text for the change list: an object by its label."""
+    if s.run.special is not None and s.run.label:
+        return s.text.replace("\ufffc", s.run.label)
+    return s.text
+
+
 def _hunks(op: ParaOp) -> list[dict]:
     """Changed stretches of a paragraph (typed number labels left out),
     each with the equal text around it."""
@@ -321,14 +328,14 @@ def _hunks(op: ParaOp) -> list[dict]:
             if cur is not None:
                 hunks.append(cur)
                 cur = None
-            equal += s.text
+            equal += _shown(s)
             continue
         if cur is None:
             if hunks:
                 hunks[-1]["after"] = equal
             cur = {"before": equal, "delete": "", "insert": "", "after": ""}
             equal = ""
-        cur[s.kind] += s.text
+        cur[s.kind] += _shown(s)
     if cur is not None:
         hunks.append(cur)
     elif hunks:

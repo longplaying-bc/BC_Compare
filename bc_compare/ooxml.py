@@ -1,6 +1,7 @@
 """Namespaces, Clark-notation helper and zip package load/save."""
 from __future__ import annotations
 
+import posixpath
 import zipfile
 from pathlib import Path
 
@@ -18,6 +19,19 @@ def qn(tag: str) -> str:
     """Convert "w:p" to Clark notation "{ns}p"."""
     prefix, local = tag.split(":", 1)
     return f"{{{NS[prefix]}}}{local}"
+
+
+def rels_part_name(part: str) -> str:
+    """Name of the relationships part of ``part`` ("word/_rels/x.xml.rels")."""
+    folder, base = posixpath.split(part)
+    return posixpath.join(folder, "_rels", base + ".rels")
+
+
+def resolve_target(part: str, target: str) -> str:
+    """Zip part name of a relationship target written in ``part``'s rels."""
+    if target.startswith("/"):
+        return posixpath.normpath(target.lstrip("/"))
+    return posixpath.normpath(posixpath.join(posixpath.dirname(part), target))
 
 
 def load_package(path: str | Path) -> dict[str, bytes]:
