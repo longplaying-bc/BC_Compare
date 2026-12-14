@@ -123,7 +123,7 @@ class Change:
     location: str  # pt-BR, e.g. "Cl. 15.2", "Cabeçalho", "Nota de rodapé 1"
     old_text: str
     new_text: str
-    uid: str  # anchor uid of the ParaOp: mod.uid if present else orig.uid
+    uid: str  # anchor uid of the ParaOp (differ.anchor_uid): "m:..." / "o:..."
 
 
 @dataclass
@@ -138,8 +138,8 @@ class Comparison:
 class Comment:
     """A user comment on one paragraph of the redline.
 
-    ``uid`` is the anchor uid of the paragraph's ``ParaOp`` (``Change.uid``
-    semantics); ``start``/``end`` are character offsets into the paragraph's
+    ``uid`` is ``differ.anchor_uid`` of the paragraph's ``ParaOp``
+    (``Change.uid``); ``start``/``end`` are character offsets into the paragraph's
     redline text (``redline_writer.redline_text``). ``text`` may hold several
     lines separated by "\\n".
     """

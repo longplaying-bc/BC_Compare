@@ -23,6 +23,12 @@ _FULL_DP_LIMIT = 10_000
 _DP_BAND = 25
 
 
+def anchor_uid(op: ParaOp) -> str:
+    """Anchor of a paragraph op, unambiguous across both documents:
+    "m:" + the modified paragraph's uid, else "o:" + the original's."""
+    return "m:" + op.mod.uid if op.mod is not None else "o:" + op.orig.uid
+
+
 def tokenize(text: str) -> list[str]:
     """Split text into words, whitespace runs and single punctuation marks."""
     return _TOKEN_RE.findall(text)
@@ -727,7 +733,7 @@ class _ChangeCollector:
     def _add(self, kind: str, op: ParaOp, old: str, new: str) -> int:
         change = Change(id=len(self.changes) + 1, kind=kind, story=self.key,
                         location=self._location(op), old_text=old,
-                        new_text=new, uid=(op.mod or op.orig).uid)
+                        new_text=new, uid=anchor_uid(op))
         self.changes.append(change)
         return change.id
 

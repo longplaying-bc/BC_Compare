@@ -47,7 +47,7 @@ def test_word_change_inside_paragraph(tmp_path):
     assert len(cmp.changes) == 1
     ch = cmp.changes[0]
     assert ch.kind == "replace"
-    assert ch.uid == ops[0].mod.uid
+    assert ch.uid == "m:" + ops[0].mod.uid
     assert ops[0].change_ids == [ch.id]
 
 
@@ -231,7 +231,7 @@ def test_move_detected(tmp_path):
     assert all(s.kind == "delete" for s in frm.segments)
     assert [c.kind for c in cmp.changes] == ["move"]
     ch = cmp.changes[0]
-    assert ch.uid == to.mod.uid
+    assert ch.uid == "m:" + to.mod.uid
     assert to.change_ids == [ch.id] and frm.change_ids == [ch.id]
 
 
@@ -406,7 +406,7 @@ def test_changes_in_document_order(tmp_path):
     assert stories == ["body", "body", "header", "footer", "footnote"]
     assert list(cmp.stories)[:4] == [
         "body", "header:default:0", "footer:default:0", "footnote:1"]
-    assert cmp.changes[0].uid == cmp.stories["body"][0].mod.uid
+    assert cmp.changes[0].uid == "m:" + cmp.stories["body"][0].mod.uid
 
 
 def test_change_snippets_are_short(tmp_path):

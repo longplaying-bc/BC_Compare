@@ -20,6 +20,7 @@ from pathlib import Path
 
 from lxml import etree
 
+from .differ import anchor_uid
 from .docx_reader import _ALT_CONTENT, _TOKEN_TAGS, _WRAPPERS
 from .model import (Comment, Comparison, Document, Para, ParaOp, RowOp,
                     Segment, TableOp)
@@ -440,10 +441,6 @@ def _walk_runs(parent: etree._Element):
             yield child
         elif child.tag in _RUN_CONTAINERS:
             yield from _walk_runs(child)
-
-
-def _anchor_uid(op: ParaOp) -> str:
-    return (op.mod or op.orig).uid
 
 
 def redline_text(op: ParaOp) -> str:
@@ -1301,26 +1298,31 @@ def _para_ops(ops: Iterable) -> Iterable[ParaOp]:
 
 
 def _plan_comments(cmp: Comparison, comments: Sequence[Comment],
-                   taken: set[int]) -> dict[int, list[tuple[int, Comment]]]:
+                   taken: set[int], written: Iterable[str]
+                   ) -> dict[int, list[tuple[int, Comment]]]:
     """Validate ``comments`` and give each an output id (its own when free,
     else the next unused one); grouped by the ``id()`` of the paragraph op.
 
-    An anchor uid is the paragraph's uid in its own document, so a deleted
-    original paragraph can share it with a modified one: the op with a
-    modified side wins.
+    ``written`` holds the keys of the stories the redline writes; a comment
+    on any other story cannot be placed and is an error.
     """
-    anchors: dict[str, ParaOp] = {}
-    for ops in cmp.stories.values():
+    written = set(written)
+    anchors: dict[str, tuple[ParaOp, bool]] = {}
+    for key, ops in cmp.stories.items():
         for op in _para_ops(ops):
-            known = anchors.get(_anchor_uid(op))
-            if known is None or (known.mod is None and op.mod is not None):
-                anchors[_anchor_uid(op)] = op
+            anchors[anchor_uid(op)] = (op, key in written)
     used = set(taken)
     planned: dict[int, list[tuple[int, Comment]]] = {}
     for c in comments:
-        op = anchors.get(c.uid)
-        if op is None or not 0 <= c.start < c.end <= len(redline_text(op)):
+        found = anchors.get(c.uid)
+        if found is None:
             raise ValueError(_OUT_OF_TEXT)
+        op, placeable = found
+        if not 0 <= c.start < c.end <= len(redline_text(op)):
+            raise ValueError(_OUT_OF_TEXT)
+        if not placeable:
+            raise ValueError("Não é possível comentar este trecho: ele não "
+                             "existe no documento gerado.")
         out_id = c.id
         if out_id in used or out_id < 0:
             out_id = max(used | {0}) + 1
@@ -1360,6 +1362,24 @@ def _existing_comment_ids(mod: Document) -> set[int]:
             if val.isdigit():
                 ids.add(int(val))
     return ids
+
+
+def _ensure_comment_style(pkg: _Package) -> None:
+    """Define the "CommentReference" character style used by the comment
+    reference runs when the styles part lacks it."""
+    styles = pkg.plain_part(STYLES_PART)
+    if styles is None or any(st.get(qn("w:styleId")) == "CommentReference"
+                             for st in styles.iter(qn("w:style"))):
+        return
+    st = etree.SubElement(styles, qn("w:style"))
+    st.set(qn("w:type"), "character")
+    st.set(qn("w:styleId"), "CommentReference")
+    etree.SubElement(st, qn("w:name")).set(qn("w:val"), "annotation reference")
+    etree.SubElement(st, qn("w:uiPriority")).set(qn("w:val"), "99")
+    etree.SubElement(st, qn("w:semiHidden"))
+    etree.SubElement(st, qn("w:unhideWhenUsed"))
+    rpr = etree.SubElement(st, qn("w:rPr"))
+    etree.SubElement(rpr, qn("w:sz")).set(qn("w:val"), "16")
 
 
 def _comments_root(pkg: _Package) -> etree._Element | None:
@@ -1433,7 +1453,8 @@ def write_redline(cmp: Comparison, out_path: str | Path, *,
     others = [el for name, el in mod.xml.items() if name not in pkg.roots]
     rev = Revisions(author, date or datetime.now(),
                     start=_max_revision_id(others) + 1)
-    planned = _plan_comments(cmp, comments, _existing_comment_ids(mod))
+    planned = _plan_comments(cmp, comments, _existing_comment_ids(mod),
+                             targets)
     writer = ParagraphWriter(
         rev, Numbering(cmp.original, mod, keep_auto_numbering), note_ids,
         planned)
@@ -1443,6 +1464,7 @@ def write_redline(cmp: Comparison, out_path: str | Path, *,
     for root in pkg.roots.values():
         writer.drop_placeholders(root)
     if writer.placed:
+        _ensure_comment_style(pkg)
         croot = _comments_root(pkg)
         for out_id, c in writer.placed:
             croot.append(_comment_element(out_id, c, rev.author, rev.date))

@@ -9,7 +9,7 @@ from datetime import datetime
 import pytest
 from lxml import etree
 
-from bc_compare.differ import compare
+from bc_compare.differ import anchor_uid, compare
 from bc_compare.docx_reader import read_docx
 from bc_compare.model import Comment, TableOp
 from bc_compare.ooxml import NS, qn
@@ -56,7 +56,7 @@ def _modify(cmp):
 
 
 def _uid(op):
-    return (op.mod or op.orig).uid
+    return anchor_uid(op)
 
 
 def _part(path, name):
@@ -304,19 +304,73 @@ def test_comment_out_of_range_raises(tmp_path, bad):
 
 def test_redline_text_rules(tmp_path):
     o, m, cmp = _cmp(tmp_path, [A, B], [A, B2])
-    ops = list(_all_ops(cmp.stories["body"]))
-    modify = next(op for op in ops if op.op == "modify")
-    assert redline_text(modify) == "".join(s.text for s in modify.segments)
-    assert "dias corridos" in redline_text(modify)
+    assert redline_text(_modify(cmp)) == (
+        "O prazo de 3045 dias corridosúteis será contado da assinatura.")
 
 
 def test_redline_text_move_to_excludes_deleted(tmp_path):
     D = "Quarta cláusula do contrato, com texto suficiente para ser movida."
-    o, m, cmp = _cmp(tmp_path, [A, B, C, D], [A, C, D.replace("Quarta", "5ª"), B])
-    for op in _all_ops(cmp.stories["body"]):
-        if op.op == "move_to":
-            assert redline_text(op) == "".join(
-                s.text for s in op.segments if s.kind != "delete")
+    D2 = "Quinta cláusula do contrato, com texto suficiente para ser movida."
+    o, m, cmp = _cmp(tmp_path, [A, B, C, D], [A, C, D2, B])
+    moves = [op for op in _all_ops(cmp.stories["body"]) if op.op == "move_to"
+             and any(x.kind == "delete" for x in op.segments)]
+    assert len(moves) == 1
+    # "Quarta" (deleted) is not shown at the destination, only "Quinta".
+    expected = "Quinta cláusula do contrato, com texto suficiente para ser movida."
+    assert redline_text(moves[0]) == expected
+    out = write_redline(cmp, tmp_path / "out.docx", comments=[
+        Comment(1, _uid(moves[0]), 0, len(expected), "movido")])
+    root = read_back(out)
+    p = next(p for p in root.iter(_w("p"))
+             if p.find(f".//{_w('commentRangeStart')}") is not None)
+    assert _text_between(p, _part(out, COMMENTS).find(
+        _w("comment")).get(_w("id"))) == expected
+
+
+def test_same_raw_uid_in_both_documents(tmp_path):
+    """A deleted original paragraph and a different modified paragraph can
+    share the raw uid "body:1"; each comment resolves to its own op."""
+    o, m, cmp = _cmp(tmp_path, [A, B, C], [A, C, "Texto novo e diferente."])
+    ops = list(_all_ops(cmp.stories["body"]))
+    deleted = next(op for op in ops if op.op == "delete" and op.orig.uid
+                   == "body:1")
+    other = next(op for op in ops if op.mod is not None
+                 and op.mod.uid == "body:1")
+    assert _uid(deleted) == "o:body:1" and _uid(other) == "m:body:1"
+    out = write_redline(cmp, tmp_path / "out.docx", comments=[
+        Comment(1, "o:body:1", 0, 5, "no apagado"),
+        Comment(2, "m:body:1", 0, 5, "no mantido")])
+    root = read_back(out)
+    got = {}
+    for p in root.iter(_w("p")):
+        for el in p.iter(_w("commentRangeStart")):
+            got[el.get(_w("id"))] = _text_between(p, el.get(_w("id")))
+    texts = {c.get(_w("id")): "".join(t.text for t in c.iter(_w("t")))
+             for c in _part(out, COMMENTS).findall(_w("comment"))}
+    by_text = {texts[k]: v for k, v in got.items()}
+    assert by_text == {"no apagado": B[:5], "no mantido": C[:5]}
+    assert accepted_text(out) == numbered_text(m)
+    assert rejected_text(out) == numbered_text(o)
+
+
+def test_comment_on_story_not_in_output_raises(tmp_path):
+    o = make_docx(tmp_path / "o.docx", [A], headers=[["Cabeçalho original"]])
+    m = make_docx(tmp_path / "m.docx", [A])
+    cmp = compare(read_docx(o), read_docx(m))
+    op = next(op for key, ops in cmp.stories.items() if key.startswith("header")
+              for op in _all_ops(ops))
+    with pytest.raises(ValueError, match="Não é possível comentar"):
+        write_redline(cmp, tmp_path / "out.docx",
+                      comments=[Comment(1, _uid(op), 0, 3, "x")])
+    assert not (tmp_path / "out.docx").exists()
+
+
+def test_comment_reference_style_defined(tmp_path):
+    o, m, cmp = _cmp(tmp_path, [A], [A])
+    out = write_redline(cmp, tmp_path / "out.docx", comments=[
+        Comment(1, _uid(_find(cmp, A)), 0, 6, "x")])
+    ids = [s.get(_w("styleId")) for s in _part(out, "word/styles.xml")]
+    assert ids.count("CommentReference") == 1
 
 
 @pytest.mark.skipif(shutil.which("soffice") is None,
