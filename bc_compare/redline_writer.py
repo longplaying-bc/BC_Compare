@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import copy
 import posixpath
+import re
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -97,6 +98,16 @@ class CommentError(ValueError):
     be shown as is. Other ValueErrors are internal."""
 
 
+# Characters XML 1.0 cannot hold (control characters, lone surrogates...).
+_NOT_XML = re.compile("[^\t\n\r\x20-\ud7ff\ue000-\ufffd\U00010000-\U0010ffff]")
+
+
+def xml_safe(text: str) -> str:
+    """``text`` without the characters XML cannot hold (user input such as
+    an author name or a comment may carry them)."""
+    return _NOT_XML.sub("", text)
+
+
 # --- Revision ids and attributes ----------------------------------------------
 
 class Revisions:
@@ -104,7 +115,7 @@ class Revisions:
     (tracked changes and, later, comments)."""
 
     def __init__(self, author: str, date: datetime, start: int = 1):
-        self.author = author
+        self.author = xml_safe(author)
         self.date = date.replace(microsecond=0).strftime("%Y-%m-%dT%H:%M:%S")
         self._next = start
 
@@ -478,6 +489,8 @@ class ParagraphWriter:
         # kept as an empty placeholder counts 1.
         self.synthetic: dict[int, tuple[etree._Element, int]] = {}
         self._extra_segs: set[int] = set()
+        # Character style of the comment reference runs.
+        self.comment_style = COMMENT_STYLE
 
     # -- runs --
 
@@ -778,8 +791,8 @@ class ParagraphWriter:
         """Mark ``comment``'s range in the written paragraph ``p``."""
         units = self._units(p)
         if sum(n for _, n in units) != len(redline_text(op)):
-            raise CommentError("Não foi possível ancorar o comentário no "
-                             "parágrafo.")
+            raise CommentError(f"Não foi possível ancorar o comentário "
+                               f"{_quoted(comment)} no parágrafo.")
         pos = 0
         start_run = None
         for r, n in units:
@@ -799,7 +812,7 @@ class ParagraphWriter:
                 break
             pos += n
         if start_run is None or end_run is None:
-            raise CommentError("Comentário fora do texto do parágrafo.")
+            raise CommentError(_OUT_OF_TEXT.format(_quoted(comment)))
         cid = str(out_id)
         start = etree.Element(qn("w:commentRangeStart"))
         start.set(qn("w:id"), cid)
@@ -809,7 +822,7 @@ class ParagraphWriter:
         ref = etree.Element(qn("w:r"))
         rpr = etree.SubElement(ref, qn("w:rPr"))
         etree.SubElement(rpr, qn("w:rStyle")).set(qn("w:val"),
-                                                  "CommentReference")
+                                                  self.comment_style)
         etree.SubElement(ref, qn("w:commentReference")).set(qn("w:id"), cid)
         self.synthetic[id(ref)] = (ref, 0)
         after = self._point(end_run, before=False)
@@ -1013,6 +1026,8 @@ def fix_final_marks(container: etree._Element) -> None:
     moved paragraph's mark (w:moveFrom/w:moveTo) arrives there as w:del/
     w:ins, since that paragraph is not moved text. (A fully deleted or
     inserted paragraph before a table is removed whole and needs no fix.)
+    Tables whose rows all go on that side are looked past; a paragraph
+    holding a section break never receives a deletion.
 
     When a deletion moves, the last paragraph takes a copy of the receiving
     paragraph's properties: after Accept All the two merge into one
@@ -1031,10 +1046,15 @@ def fix_final_marks(container: etree._Element) -> None:
     for rev in _marks(p):
         side = _MARK_SIDE[rev.tag]
         target = _prev_block(p)
-        while (target is not None and target.tag == qn("w:p")
-               and any(_MARK_SIDE[m.tag] == side for m in _marks(target))):
+        while target is not None and (
+                (target.tag == qn("w:p") and any(
+                    _MARK_SIDE[m.tag] == side for m in _marks(target)))
+                or _table_removed(target, side)):
             target = _prev_block(target)
-        if target is None or target.tag != qn("w:p"):
+        if (target is None or target.tag != qn("w:p")
+                or target.find(f"{qn('w:pPr')}/{qn('w:sectPr')}") is not None):
+            # (a section break's mark must stay: removing it would merge
+            # two sections)
             continue
         rev.getparent().remove(rev)
         # The receiving paragraph is not moved text: a moved paragraph's
@@ -1049,6 +1069,20 @@ def fix_final_marks(container: etree._Element) -> None:
         ppr.remove(rpr)
         if len(ppr) == 0:
             p.remove(ppr)
+
+
+def _table_removed(el: etree._Element, side: str) -> bool:
+    """Whether ``el`` is a table whose rows all go on that side of
+    Accept/Reject All (the table then vanishes, so a paragraph before it
+    can take the last paragraph's mark revision)."""
+    if el.tag != qn("w:tbl"):
+        return False
+    rows = table_rows(el)
+    return bool(rows) and all(
+        any(_MARK_SIDE.get(m.tag) == side for m in
+            (tr.find(qn("w:trPr")) if tr.find(qn("w:trPr")) is not None
+             else []))
+        for tr in rows)
 
 
 def _take_properties(p: etree._Element, source: etree._Element) -> None:
@@ -1509,7 +1543,15 @@ def _plan_notes(cmp: Comparison, pkg: _Package
 
 _COMMENTS_CT = ("application/vnd.openxmlformats-officedocument."
                 "wordprocessingml.comments+xml")
-_OUT_OF_TEXT = "Comentário fora do texto do parágrafo."
+_OUT_OF_TEXT = "Comentário fora do texto do parágrafo: {}. Selecione o trecho de novo."
+
+
+def _quoted(c: Comment, limit: int = 40) -> str:
+    """The start of a comment's text, quoted, to name it in a message."""
+    text = " ".join(xml_safe(c.text).split())
+    if len(text) > limit:
+        text = text[:limit - 1].rstrip() + "…"
+    return f"\u201c{text}\u201d"
 
 
 def _para_ops(ops: Iterable) -> Iterable[ParaOp]:
@@ -1541,13 +1583,14 @@ def _plan_comments(cmp: Comparison, comments: Sequence[Comment],
     for c in comments:
         found = anchors.get(c.uid)
         if found is None:
-            raise CommentError(_OUT_OF_TEXT)
+            raise CommentError(_OUT_OF_TEXT.format(_quoted(c)))
         op, placeable = found
         if not 0 <= c.start < c.end <= len(redline_text(op)):
-            raise CommentError(_OUT_OF_TEXT)
+            raise CommentError(_OUT_OF_TEXT.format(_quoted(c)))
         if not placeable:
-            raise CommentError("Não é possível comentar este trecho: ele não "
-                             "existe no documento gerado.")
+            raise CommentError(f"Não é possível comentar este trecho "
+                               f"({_quoted(c)}): ele não existe no documento "
+                               "gerado.")
         out_id = c.id
         if out_id in used or out_id < 0:
             out_id = max(used | {0}) + 1
@@ -1565,7 +1608,7 @@ def _comment_element(out_id: int, c: Comment, author: str, date: str
     initials = "".join(w[0] for w in author.split())[:4]
     if initials:
         el.set(qn("w:initials"), initials)
-    for k, line in enumerate(c.text.split("\n")):
+    for k, line in enumerate(xml_safe(c.text).split("\n")):
         p = etree.SubElement(el, qn("w:p"))
         if k == 0:
             r = etree.SubElement(p, qn("w:r"))
@@ -1589,16 +1632,37 @@ def _existing_comment_ids(mod: Document) -> set[int]:
     return ids
 
 
-def _ensure_comment_style(pkg: _Package) -> None:
-    """Define the "CommentReference" character style used by the comment
+COMMENT_STYLE = "CommentReference"
+
+
+def _comment_style(mod: Document) -> str:
+    """Id of the modified document's comment reference character style: the
+    one with id "CommentReference" or named "annotation reference" (Word's
+    built-in name, also in localized files), else "CommentReference"."""
+    styles = mod.xml.get(STYLES_PART)
+    found = None
+    for st in (styles.iter(qn("w:style")) if styles is not None else []):
+        sid = st.get(qn("w:styleId"))
+        name = st.find(qn("w:name"))
+        if sid == COMMENT_STYLE:
+            return sid
+        if (found is None and sid and name is not None
+                and (name.get(qn("w:val")) or "").casefold()
+                == "annotation reference"):
+            found = sid
+    return found or COMMENT_STYLE
+
+
+def _ensure_comment_style(pkg: _Package, style_id: str) -> None:
+    """Define the character style ``style_id`` used by the comment
     reference runs when the styles part lacks it."""
     styles = pkg.plain_part(STYLES_PART)
-    if styles is None or any(st.get(qn("w:styleId")) == "CommentReference"
+    if styles is None or any(st.get(qn("w:styleId")) == style_id
                              for st in styles.iter(qn("w:style"))):
         return
     st = etree.SubElement(styles, qn("w:style"))
     st.set(qn("w:type"), "character")
-    st.set(qn("w:styleId"), "CommentReference")
+    st.set(qn("w:styleId"), style_id)
     etree.SubElement(st, qn("w:name")).set(qn("w:val"), "annotation reference")
     etree.SubElement(st, qn("w:uiPriority")).set(qn("w:val"), "99")
     etree.SubElement(st, qn("w:semiHidden"))
@@ -1684,6 +1748,7 @@ def write_redline(cmp: Comparison, out_path: str | Path, *,
     writer = ParagraphWriter(
         rev, Numbering(cmp.original, mod, keep_auto_numbering), note_ids,
         planned, media)
+    writer.comment_style = _comment_style(mod)
     part_of = {id(root): name for name, root in pkg.roots.items()}
     for key, ops in cmp.stories.items():
         if key in targets:
@@ -1692,7 +1757,7 @@ def write_redline(cmp: Comparison, out_path: str | Path, *,
     for root in pkg.roots.values():
         writer.drop_placeholders(root)
     if writer.placed:
-        _ensure_comment_style(pkg)
+        _ensure_comment_style(pkg, writer.comment_style)
         croot = _comments_root(pkg)
         for out_id, c in writer.placed:
             croot.append(_comment_element(out_id, c, rev.author, rev.date))

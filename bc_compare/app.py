@@ -18,7 +18,7 @@ from pathlib import Path
 
 from .convert import ConversionError, ensure_docx
 from .differ import compare
-from .docx_reader import READ_ERRORS, read_docx
+from .docx_reader import READ_ERRORS, DocxReadError, read_docx
 from .model import Comment, Comparison, Document
 from .redline_writer import CommentError, write_redline
 from .render import changes_json, render_views, summary
@@ -103,8 +103,12 @@ class Api:
             self._cmp = self._paths = None
             try:
                 self._workdir = Path(tempfile.mkdtemp(prefix="bc_compare_"))
-                orig = self._read("original", original)
-                mod = self._read("modificado", modificado)
+                try:
+                    orig = self._read("original", original)
+                    mod = self._read("modificado", modificado)
+                finally:
+                    # Everything is in memory now: converted copies go.
+                    self.limpar()
                 cmp = compare(orig, mod)
                 views = render_views(cmp,
                                      keep_auto_numbering=bool(manter_numeracao))
@@ -183,7 +187,8 @@ class Api:
                 and isinstance(d.get("modificado"), str)][:MAX_RECENTS]
 
     def limpar(self) -> None:
-        """Delete the temporary folder of the current comparison."""
+        """Delete the temporary folder of the comparison being read (it is
+        deleted right after reading; this is also called on close)."""
         if self._workdir is not None:
             shutil.rmtree(self._workdir, ignore_errors=True)
             self._workdir = None
@@ -204,6 +209,9 @@ class Api:
             return read_docx(ensure_docx(path, sub))
         except ConversionError as exc:
             raise _UserError(str(exc)) from None
+        except DocxReadError as exc:
+            raise _UserError(f'Não foi possível ler o documento {label} '
+                             f'"{path.name}". {exc}') from None
         except READ_ERRORS:
             raise _UserError(f'Não foi possível ler o documento {label} '
                              f'"{path.name}". Verifique se é um arquivo Word '

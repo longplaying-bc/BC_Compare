@@ -36,10 +36,23 @@ MATH_TAGS = (f"{{{_M_NS}}}oMathPara", f"{{{_M_NS}}}oMath")
 
 _PARSER = etree.XMLParser(resolve_entities=False, no_network=True)
 
+
+
+class DocxReadError(ValueError):
+    """A package that is not a readable Word document; the message is
+    pt-BR and can be shown as is."""
+
+
+NOT_WORD_DOCUMENT = (
+    "O arquivo não está no formato de documento do Word esperado (por "
+    "exemplo, foi salvo como \u201cStrict Open XML\u201d). Abra-o no Word e "
+    "salve como Documento do Word (.docx).")
+
 # What read_docx raises on unreadable input: missing/unreadable file, bad zip,
-# missing word/document.xml (KeyError), malformed XML, or a missing w:body.
+# missing word/document.xml (KeyError), malformed XML, or a document without
+# a WordprocessingML body (DocxReadError).
 READ_ERRORS = (OSError, zipfile.BadZipFile, KeyError, etree.XMLSyntaxError,
-               AttributeError)
+               DocxReadError)
 
 
 # --- Accepting pending revisions ----------------------------------------------
@@ -473,6 +486,8 @@ def read_docx(path: str | Path) -> Document:
             accept_all(part)
     root = xml["word/document.xml"]
     body = root.find(qn("w:body"))
+    if body is None:  # e.g. Strict OOXML, whose namespaces differ
+        raise DocxReadError(NOT_WORD_DOCUMENT)
     resolver = NumberingResolver(xml.get("word/numbering.xml"),
                                  xml.get("word/styles.xml"))
     rels = _resolve_rels(xml)

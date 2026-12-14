@@ -103,9 +103,8 @@ def test_workdir_per_comparison_and_per_input(docs, monkeypatch):
     assert seen[0] != seen[1] and seen[1].parent == first
     assert api.comparar(str(docs[0]), str(docs[1]), False)["ok"]
     second = seen[2].parent
-    assert second != first and not first.exists() and second.exists()
-    api.limpar()
-    assert not second.exists()
+    # Deleted as soon as both documents are read.
+    assert second != first and not first.exists() and not second.exists()
     api.limpar()  # idempotent
 
 

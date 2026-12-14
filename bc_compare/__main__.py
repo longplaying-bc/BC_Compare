@@ -27,10 +27,6 @@ def _parser() -> argparse.ArgumentParser:
     return p
 
 
-def _count(cmp) -> int:
-    return len(cmp.changes)
-
-
 def main(argv: list[str] | None = None) -> int:
     args = _parser().parse_args(argv)
     docs = []
@@ -42,7 +38,12 @@ def main(argv: list[str] | None = None) -> int:
             print(f"Erro: não foi possível ler o documento {label} "
                   f"'{Path(path).name}': {exc}", file=sys.stderr)
             return 2
-    cmp = compare(docs[0], docs[1])
+    try:
+        cmp = compare(docs[0], docs[1])
+    except Exception as exc:  # noqa: BLE001 - internal; never a traceback
+        print(f"Erro: não foi possível comparar os documentos: {exc}",
+              file=sys.stderr)
+        return 2
     try:
         out = write_redline(cmp, args.saida, author=args.autor,
                             keep_auto_numbering=args.manter_numeracao)
@@ -50,7 +51,11 @@ def main(argv: list[str] | None = None) -> int:
         print(f"Erro: não foi possível gravar '{args.saida}': {exc}",
               file=sys.stderr)
         return 2
-    n = _count(cmp)
+    except Exception as exc:  # noqa: BLE001 - internal; never a traceback
+        print(f"Erro: não foi possível gerar o redline: {exc}",
+              file=sys.stderr)
+        return 2
+    n = len(cmp.changes)
     print(f"{n} alteração" if n == 1 else f"{n} alterações")
     print(out)
     return 0

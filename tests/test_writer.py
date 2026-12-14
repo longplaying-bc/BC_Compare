@@ -60,13 +60,17 @@ def _resolve(root: etree._Element, keep: tuple[str, str],
     ``keep``: revision kinds whose content stays (unwrapped);
     ``drop``: kinds whose content goes away. A paragraph whose mark is in
     ``drop`` merges with the following paragraph (when one follows directly);
-    a table row marked with a ``drop`` kind is removed.
+    a table row marked with a ``drop`` kind is removed, and a table left
+    without rows with it.
     """
     root = copy.deepcopy(root)
     for tr in list(root.iter(qn("w:tr"))):
         trpr = tr.find(qn("w:trPr"))
         if trpr is not None and any(trpr.find(qn(t)) is not None for t in drop):
             tr.getparent().remove(tr)
+    for tbl in list(root.iter(qn("w:tbl"))):
+        if tbl.find(f".//{qn('w:tr')}") is None:  # every row went
+            tbl.getparent().remove(tbl)
     for el in list(root.iter(*(qn(t) for t in drop))):
         if el.getparent() is not None and el.getparent().tag not in _MARK_PARENTS:
             el.getparent().remove(el)
