@@ -151,12 +151,10 @@ def _join_next(p: etree._Element) -> None:
                 and not _has_content(p)):
             p.getparent().remove(p)
         return
-    content = [c for c in p if c.tag != qn("w:pPr")]
-    if _has_content(p):
-        nppr = nxt.find(qn("w:pPr"))
-        at = 1 if nppr is not None else 0
-        for child in reversed(content):
-            nxt.insert(at, child)
+    # Its content (bookmarks included) goes to the start of the next one.
+    at = 1 if nxt.find(qn("w:pPr")) is not None else 0
+    for child in reversed([c for c in p if c.tag != qn("w:pPr")]):
+        nxt.insert(at, child)
     p.getparent().remove(p)
 
 
