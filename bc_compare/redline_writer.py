@@ -44,6 +44,9 @@ _RANGE_MARKS = {qn(f"w:{t}") for t in (
     "moveFromRangeStart", "moveFromRangeEnd", "moveToRangeStart",
     "moveToRangeEnd", "permStart", "permEnd", "proofErr")}
 _REVISION_TAGS = {qn(t) for t in _MARK_ORDER}
+# Which side of Accept/Reject a paragraph mark revision removes.
+_MARK_SIDE = {qn("w:ins"): "added", qn("w:moveTo"): "added",
+              qn("w:del"): "removed", qn("w:moveFrom"): "removed"}
 # Elements dropped when accepting existing revisions: formatting changes,
 # move ranges and table cell revisions.
 _FLATTEN_DROP = {qn(f"w:{t}") for t in (
@@ -67,11 +70,14 @@ _NOTE_REF_TAGS = {qn("w:footnoteReference"): "footnote",
 _NOTE_KINDS = ("footnote", "endnote")
 
 # Wrapper of each segment kind: plain text, a deleted/moved-from paragraph,
-# and a moved-to paragraph (whose word edits are w:ins/w:del siblings of
-# its w:moveTo runs).
+# and a moved-to paragraph. OMIT leaves a kind out: a moved-to paragraph
+# shows only the modified text (kept text in w:moveTo, added words in
+# w:ins); the deleted words and old number are shown once, in the
+# w:moveFrom paragraph, so Reject All has nothing to put back there.
+OMIT = ""
 PLAIN = {"equal": None, "insert": "w:ins", "delete": "w:del"}
 MOVE_FROM = {"equal": None, "insert": "w:ins", "delete": "w:moveFrom"}
-MOVE_TO = {"equal": "w:moveTo", "insert": "w:ins", "delete": "w:del"}
+MOVE_TO = {"equal": "w:moveTo", "insert": "w:ins", "delete": OMIT}
 
 # Schema order of the w:pPr children (CT_PPr).
 _PPR_ORDER = [qn(f"w:{t}") for t in (
@@ -334,7 +340,7 @@ class Numbering:
     def still_numbered(self, p: etree._Element) -> bool:
         """Whether ``p`` gets a number in the redline (through its style
         once its own w:numPr is gone)."""
-        return self.mod._resolve(p) is not None
+        return self.mod.is_numbered(p)
 
 
 def _suffix(level_ppr: etree._Element | None) -> str:
@@ -472,7 +478,7 @@ class ParagraphWriter:
         """
         mod_src = mod.sources if mod is not None else {}
         orig_src = orig.sources if orig is not None else {}
-        live = [s for s in segments if s.text]
+        live = [s for s in segments if s.text and tags[s.kind] != OMIT]
         first_k = {}
         last_k = {}
         for k, seg in enumerate(live):
@@ -604,6 +610,8 @@ class ParagraphWriter:
                               _label_rpr(level_n, p)))
         at = 1 if len(p) and p[0].tag == qn("w:pPr") else 0
         for kind, text, rpr in items:
+            if tags[kind] == OMIT:
+                continue
             runs = _text_runs(text, rpr, deleted=tags[kind] in (
                 "w:del", "w:moveFrom"))
             if tags[kind] is None:
@@ -646,6 +654,47 @@ class ParagraphWriter:
         self.mark(p, tags["delete"])
         return p
 
+    def _split_note_refs(self, op: ParaOp, mod: RunIndex | None,
+                         orig: RunIndex | None) -> list[Segment]:
+        """``op.segments``, with an "equal" footnote/endnote reference whose
+        original note is not the modified note behind it (e.g. a note
+        replaced under the same reference mark) split into the deleted
+        original reference and the inserted modified one.
+
+        The word diff compares reference marks as equal tokens, so without
+        this the original note (re-added as deleted) would have no
+        reference, and Reject All would show the modified note.
+        """
+        if mod is None or orig is None:
+            return list(op.segments)
+        starts: dict[int, object] = {}
+        pos = 0
+        for run in op.orig.runs:
+            if run.special is not None:
+                starts[pos] = run
+            pos += len(run.text)
+        out: list[Segment] = []
+        o_pos = 0  # offset of the segment in the original text
+        for seg in op.segments:
+            if seg.kind == "equal" and seg.run.special is not None:
+                kid = mod.sources[id(seg.run)].kids[0]
+                o_run = starts.get(o_pos)
+                o_kid = (orig.sources[id(o_run)].kids[0]
+                         if o_run is not None else None)
+                if (kid.tag in _NOTE_REF_TAGS and o_kid is not None
+                        and o_kid.tag == kid.tag):
+                    mapped = self.note_ids.get(
+                        (_NOTE_REF_TAGS[kid.tag], o_kid.get(qn("w:id"))))
+                    if mapped is not None and mapped != kid.get(qn("w:id")):
+                        out += [Segment("delete", seg.text, o_run),
+                                Segment("insert", seg.text, seg.run)]
+                        o_pos += len(seg.text)
+                        continue
+            if seg.kind != "insert":
+                o_pos += len(seg.text)
+            out.append(seg)
+        return out
+
     def write_op(self, op: ParaOp, p: etree._Element | None,
                  mod: RunIndex | None) -> etree._Element | None:
         """Apply one paragraph op.
@@ -667,9 +716,10 @@ class ParagraphWriter:
             self.mark(p, "w:ins")
             return None
         tags = MOVE_TO if kind == "move_to" else PLAIN
-        if kind == "move_to" or any(s.kind != "equal" for s in op.segments):
-            orig = index_runs(op.orig) if op.orig is not None else None
-            self.write_runs(p, op.segments, mod, orig, tags)
+        orig = index_runs(op.orig) if op.orig is not None else None
+        segments = self._split_note_refs(op, mod, orig)
+        if kind == "move_to" or any(s.kind != "equal" for s in segments):
+            self.write_runs(p, segments, mod, orig, tags)
         self.number_text(p, op.orig, op.mod, tags)
         if kind == "move_to":
             self.mark(p, "w:moveTo")
@@ -744,8 +794,10 @@ def fix_final_marks(container: etree._Element) -> None:
     """Move revisions off the last paragraph mark of a body or cell.
 
     Accept/Reject All never remove that mark. Its revision moves to the
-    nearest preceding paragraph that lacks that kind of revision, so each
-    side still ends with the right number of paragraphs. (A fully deleted or
+    nearest preceding paragraph whose mark is not already removed on that
+    side, so each side still ends with the right number of paragraphs. A
+    moved paragraph's mark (w:moveFrom/w:moveTo) arrives there as w:del/
+    w:ins, since that paragraph is not moved text. (A fully deleted or
     inserted paragraph before a table is removed whole and needs no fix.)
 
     When a deletion moves, the last paragraph takes a copy of the receiving
@@ -763,15 +815,19 @@ def fix_final_marks(container: etree._Element) -> None:
     if nxt is not None and nxt.tag != qn("w:sectPr"):
         return
     for rev in _marks(p):
+        side = _MARK_SIDE[rev.tag]
         target = _prev_block(p)
         while (target is not None and target.tag == qn("w:p")
-               and any(m.tag == rev.tag for m in _marks(target))):
+               and any(_MARK_SIDE[m.tag] == side for m in _marks(target))):
             target = _prev_block(target)
         if target is None or target.tag != qn("w:p"):
             continue
         rev.getparent().remove(rev)
+        # The receiving paragraph is not moved text: a moved paragraph's
+        # mark becomes a plain inserted/deleted paragraph mark there.
+        rev.tag = qn("w:del") if side == "removed" else qn("w:ins")
         add_mark(target, rev)
-        if rev.tag in (qn("w:del"), qn("w:moveFrom")):
+        if side == "removed":
             _take_properties(p, target)
     rpr = p.find(f"{qn('w:pPr')}/{qn('w:rPr')}")
     if rpr is not None and len(rpr) == 0:
@@ -981,9 +1037,10 @@ class _Package:
         types = self.plain_part(CONTENT_TYPES)
         if rels is None or types is None:
             return None
-        name = f"word/{kind}s.xml"
-        if name in self.mod.parts:
-            return None  # an unrelated part already uses the name
+        taken = set(self.mod.parts) | set(self.roots)
+        name = next(n for n in (f"word/{kind}s{k or ''}.xml"
+                                for k in range(len(taken) + 2))
+                    if n not in taken)  # an unrelated part may hold the name
         root = etree.Element(qn(f"w:{kind}s"),
                              nsmap={"w": NS["w"], "r": NS["r"]})
         for nid, typ in (("-1", "separator"), ("0", "continuationSeparator")):
@@ -999,7 +1056,7 @@ class _Package:
         rel = etree.SubElement(rels, f"{{{_REL_NS}}}Relationship")
         rel.set("Id", rid)
         rel.set("Type", f"{NS['r']}/{kind}s")
-        rel.set("Target", f"{kind}s.xml")
+        rel.set("Target", name[len("word/"):])
         override = etree.SubElement(types, f"{{{_CT_NS}}}Override")
         override.set("PartName", f"/{name}")
         override.set("ContentType", _NOTE_CT.format(kind))

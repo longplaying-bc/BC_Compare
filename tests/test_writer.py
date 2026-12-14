@@ -53,26 +53,6 @@ def _mark(p: etree._Element, tags: tuple[str, ...]) -> bool:
     return rpr is not None and any(rpr.find(qn(t)) is not None for t in tags)
 
 
-def _drop_move_ranges(root: etree._Element, kind: str) -> None:
-    """Remove the word edits (w:ins/w:del) inside the move ranges of one
-    side: rejecting (or accepting) a move takes back the whole moved range,
-    edits made to the moved text included."""
-    start, end = qn(kind + "RangeStart"), qn(kind + "RangeEnd")
-    open_ids: set[str] = set()
-    doomed = []
-    for el in root.iter():
-        if el.tag == start:
-            open_ids.add(el.get(qn("w:id")))
-        elif el.tag == end:
-            open_ids.discard(el.get(qn("w:id")))
-        elif (open_ids and el.tag in (qn("w:ins"), qn("w:del"))
-              and el.getparent().tag not in _MARK_PARENTS):
-            doomed.append(el)
-    for el in doomed:
-        if el.getparent() is not None:
-            el.getparent().remove(el)
-
-
 def _resolve(root: etree._Element, keep: tuple[str, str],
              drop: tuple[str, str]) -> etree._Element:
     """Apply one side of every revision to a copy of ``root``.
@@ -83,9 +63,6 @@ def _resolve(root: etree._Element, keep: tuple[str, str],
     a table row marked with a ``drop`` kind is removed.
     """
     root = copy.deepcopy(root)
-    for kind in drop:
-        if kind in ("w:moveTo", "w:moveFrom"):
-            _drop_move_ranges(root, kind)
     for tr in list(root.iter(qn("w:tr"))):
         trpr = tr.find(qn("w:trPr"))
         if trpr is not None and any(trpr.find(qn(t)) is not None for t in drop):
@@ -324,6 +301,7 @@ def _fn(text: str, nid: int, kind: str = "footnote") -> str:
 NOTE_1 = "Nota sobre o reajuste anual pelo IPCA."
 NOTE_1M = "Nota sobre o reajuste anual pelo IGP-M."
 NOTE_2 = "Nota sobre a multa por atraso no pagamento."
+NOTE_REPLACED = "Prazo de garantia de doze meses contados da entrega."
 FN_O = {"footnotes": {"1": [NOTE_1], "2": [NOTE_2]}}
 FN_M = {"footnotes": {"1": [NOTE_1M]}}
 EN_O = {"endnotes": {"1": [NOTE_1], "2": [NOTE_2]}}
@@ -397,6 +375,9 @@ PAIRS = {
                         [_fn(A, 1, "endnote"), B], EN_O, EN_M),
     "footnote_paragraph_deleted": ([A, _fn(B, 2), C], [A, C],
                                    {"footnotes": {"2": [NOTE_2]}}, {}),
+    "note_replaced_same_ref": ([_fn(A, 1), C], [_fn(A, 1), C],
+                               {"footnotes": {"1": [NOTE_1]}},
+                               {"footnotes": {"1": [NOTE_REPLACED]}}),
     "footnote_ref_moved": ([_fn(A, 1), B, C], [A, B, _fn(C, 1)],
                            {"footnotes": {"1": [NOTE_1]}}),
 }
@@ -673,18 +654,18 @@ def test_move_markup(tmp_path):
     src = starts["moveFrom"][0].getparent()
     dst = starts["moveTo"][0].getparent()
     assert _para_text(src) == B
-    assert _para_text(dst) == B  # kept + deleted text, in place
+    assert _para_text(dst) == B2  # only the modified text (ruling R6)
     # Source: all runs in w:moveFrom, as deleted text.
     for r in src.iter(qn("w:r")):
         assert _wrapped_in(r, "w:moveFrom")
     assert src.find(f".//{qn('w:t')}") is None
-    # Destination: kept text in w:moveTo; the word edit is a w:del sibling.
+    # Destination: kept text in w:moveTo; deleted words are not repeated
+    # there (the w:moveFrom origin shows them).
     kept = "".join(t.text for w in dst.findall(qn("w:moveTo"))
                    for t in w.iter(qn("w:t")))
     assert kept == B2
-    dels = dst.findall(qn("w:del"))
-    assert ["".join(t.text for t in d.iter(qn("w:delText"))) for d in dels] \
-        == ["e "]
+    assert dst.find(f".//{qn('w:del')}") is None
+    assert dst.find(f".//{qn('w:delText')}") is None
     assert root.xpath("//w:moveTo//w:del | //w:moveTo//w:ins",
                       namespaces=ns) == []
     revs = list(root.iter(qn("w:ins"), qn("w:del"), qn("w:moveFrom"),
@@ -935,3 +916,67 @@ def test_removed_note_without_notes_part(tmp_path, kind):
     assert notes_view(out, REJECT) == notes_view(o)
     assert notes_view(out, ACCEPT) == notes_view(m) == []
     assert read_docx(out).stories  # still readable
+
+
+def test_moved_numbered_paragraph_shows_old_label_only_at_origin(tmp_path):
+    o, m, out = _redline(tmp_path, [num(A), num(B), num(C), num(D)],
+                         [num(A), num(C), num(B2), num(D)], NUM)
+    root = read_back(out)
+    dst = root.find(f".//{qn('w:moveToRangeStart')}").getparent()
+    src = root.find(f".//{qn('w:moveFromRangeStart')}").getparent()
+    assert dst.find(f".//{qn('w:del')}") is None
+    assert _para_text(dst) == "3.\t" + B2
+    assert _para_text(src) == "2.\t" + B
+    labels = [w for w in dst if w.tag == qn("w:ins")]
+    assert "".join(t.text for t in labels[0].iter(qn("w:t"))) == "3."
+
+
+def test_note_replaced_under_same_reference(tmp_path):
+    o, m, out = _redline(tmp_path, *PAIRS["note_replaced_same_ref"])
+    refs = list(read_back(out).iter(qn("w:footnoteReference")))
+    assert len(refs) == 2
+    kinds = [next(a.tag for a in r.iterancestors(qn("w:ins"), qn("w:del")))
+             for r in refs]
+    assert kinds == [qn("w:del"), qn("w:ins")]
+    assert refs[0].get(qn("w:id")) != refs[1].get(qn("w:id"))
+    assert notes_view(out, REJECT) == notes_view(o) == [
+        ("footnote", [NOTE_1])]
+    assert notes_view(out, ACCEPT) == notes_view(m)
+
+
+def test_notes_part_name_clash_uses_free_name(tmp_path):
+    o = make_docx(tmp_path / "o.docx", [_fn(A, 1), C],
+                  footnotes={"1": [NOTE_1]})
+    m = make_docx(tmp_path / "m.docx", [A, C])
+    # An unrelated part already called word/footnotes.xml (not a notes part
+    # of the body).
+    with zipfile.ZipFile(m, "a") as z:
+        z.writestr("word/footnotes.xml", f'<x xmlns:w="{W}"/>')
+    out = write_redline(compare(read_docx(o), read_docx(m)),
+                        tmp_path / "out.docx")
+    names = zipfile.ZipFile(out).namelist()
+    assert read_back(out, "word/footnotes.xml").tag == "x"  # untouched
+    assert "word/footnotes1.xml" in names
+    rels = read_back(out, "word/_rels/document.xml.rels")
+    assert any(r.get("Target") == "footnotes1.xml" for r in rels)
+    ct = read_back(out, "[Content_Types].xml")
+    assert any(e.get("PartName") == "/word/footnotes1.xml" for e in ct)
+    deleted_refs = [r for r in read_back(out).iter(qn("w:footnoteReference"))
+                    if any(a.tag == qn("w:del") for a in r.iterancestors())]
+    assert len(deleted_refs) == 1
+    assert read_docx(out).stories  # still readable
+
+
+def test_relocated_move_mark_becomes_plain(tmp_path):
+    # The last paragraph's mark cannot be removed; a moved paragraph's mark
+    # lands on the paragraph before it (not moved text) as w:ins / w:del.
+    o, m, out = _redline(tmp_path, [A, B, C, D], [A, C, D, B2])
+    paras = read_back(out).find(qn("w:body")).findall(qn("w:p"))
+    marks = [[etree.QName(c).localname for c in
+              p.find(f"{qn('w:pPr')}/{qn('w:rPr')}")]
+             if p.find(f"{qn('w:pPr')}/{qn('w:rPr')}") is not None else []
+             for p in paras]
+    assert marks[-1] == []
+    assert "ins" in marks[-2] and "moveTo" not in marks[-2]
+    assert accepted_text(out) == accepted_text(m)
+    assert rejected_text(out) == accepted_text(o)

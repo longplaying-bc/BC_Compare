@@ -148,6 +148,11 @@ class NumberingResolver:
 
     # -- public API ---------------------------------------------------------
 
+    def is_numbered(self, p: etree._Element) -> bool:
+        """Whether p belongs to a list (own w:numPr or its style's); never
+        advances counters."""
+        return self._resolve(p) is not None
+
     def level_ppr(self, p: etree._Element) -> etree._Element | None:
         """The w:pPr of the numbering level applying to p; never advances counters."""
         res = self._resolve(p)
