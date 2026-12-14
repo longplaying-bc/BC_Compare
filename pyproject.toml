@@ -3,7 +3,7 @@ name = "bc-compare"
 version = "0.1.0"
 description = "Comparador de documentos Word com redline em controle de alterações"
 requires-python = ">=3.12"
-dependencies = ["lxml==6.2.1"]
+dependencies = ["lxml==6.2.1", "pywebview==6.2.1"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
