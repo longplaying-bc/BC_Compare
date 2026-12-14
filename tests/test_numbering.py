@@ -146,3 +146,42 @@ def test_table_cell_paragraphs_numbered_in_document_order(tmp_path):
     assert blocks[0].number == "1."
     assert blocks[1].rows[0].cells[0][0].number == "2."
     assert blocks[2].number == "3."
+
+
+def test_islgl_renders_every_level_as_decimal(tmp_path):
+    # "ARTIGO I" with a legal sub-level: Word shows "1.01", not "I.01".
+    n = absnum(0, lvl(0, "upperRoman", "ARTIGO %1"),
+               lvl(1, "decimalZero", "%1.%2", extra="<w:isLgl/>")) + num(1, 0)
+    assert labels(tmp_path, items(0, 1, 1, 0, 1), n) == [
+        "ARTIGO I", "1.01", "1.02", "ARTIGO II", "2.01"]
+
+
+def test_numfmt_none_shows_no_number(tmp_path):
+    n = absnum(0, lvl(0, "none", "%1"), lvl(1, text="%2.")) + num(1, 0)
+    assert labels(tmp_path, items(0, 1), n) == ["", "1."]
+
+
+def test_unsupported_format_leaves_whole_list_unresolved(tmp_path):
+    # ordinalText and friends cannot be rendered: every paragraph of the
+    # list keeps Word's automatic numbering (no label at all).
+    n = (absnum(0, lvl(0), lvl(1, "ordinalText", "%2")) + num(1, 0)
+         + absnum(1, lvl(0)) + num(2, 1))
+    body = items(0, 1, 0) + items(0, nid=2)
+    assert labels(tmp_path, body, n) == [None, None, None, "1."]
+
+
+def test_level_redefinition_leaves_list_unresolved(tmp_path):
+    override = ('<w:lvlOverride w:ilvl="0">' + lvl(0, "upperLetter", "%1)")
+                + "</w:lvlOverride>")
+    n = absnum(0, lvl(0)) + num(1, 0) + num(2, 0, override)
+    body = items(0, nid=1) + items(0, nid=2)
+    assert labels(tmp_path, body, n) == [None, None]
+
+
+def test_unresolved_list_is_still_numbered(tmp_path):
+    n = absnum(0, lvl(0, "cardinalText", "%1")) + num(1, 0)
+    path = make_docx(tmp_path / "d.docx", items(0), numbering=n)
+    doc = read_docx(path)
+    res = NumberingResolver(doc.xml["word/numbering.xml"], None)
+    p = doc.stories["body"].blocks[0].element
+    assert res.is_numbered(p) and res.label(p) is None

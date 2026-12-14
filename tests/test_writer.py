@@ -1040,3 +1040,14 @@ def test_cells_inside_content_controls_are_compared(tmp_path):
         tmp_path, [A, _table(R1, _sdt_cell_row("Preço", "R$ 1.000,00"))],
         [A, _table(R1)])
     assert rejected_text(out) == accepted_text(o)
+
+
+def test_unresolved_list_keeps_automatic_numbering(tmp_path):
+    numbering = NUMBERING.replace('w:val="decimal"/><w:lvlText w:val="%1.%2"',
+                                  'w:val="ordinalText"/><w:lvlText w:val="%2"')
+    o, m, out = _redline(tmp_path, [num(A), num(B, 1), num(C)],
+                         [num(A), num(C), num(X, 1)], {"numbering": numbering})
+    assert accepted_text(out) == numbered_text(m) == [A, C, X]
+    assert rejected_text(out) == numbered_text(o) == [A, B, C]
+    for p in read_back(out).iter(qn("w:p")):
+        assert p.find(f"{qn('w:pPr')}/{qn('w:numPr')}") is not None

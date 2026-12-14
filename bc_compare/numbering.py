@@ -33,7 +33,15 @@ def _letters(n: int) -> str:
     return chr(ord("a") + (n - 1) % 26) * ((n - 1) // 26 + 1)
 
 
+# Number formats rendered here; a list using any other format (ordinalText,
+# cardinalText, chicago...) is left to Word (see ``NumberingResolver``).
+SUPPORTED_FORMATS = {"decimal", "decimalZero", "lowerLetter", "upperLetter",
+                     "lowerRoman", "upperRoman", "bullet", "none"}
+
+
 def _format(n: int, fmt: str) -> str:
+    if fmt == "none":
+        return ""
     if fmt == "decimalZero":
         return f"{n:02d}"
     if fmt == "lowerLetter":
@@ -48,7 +56,14 @@ def _format(n: int, fmt: str) -> str:
 
 
 class NumberingResolver:
-    """Stateful: call ``label`` once per paragraph, in document order."""
+    """Stateful: call ``label`` once per paragraph, in document order.
+
+    A list this resolver cannot render faithfully (a level with an
+    unsupported number format, or a w:num that redefines levels through
+    w:lvlOverride/w:lvl) is unresolved as a whole: ``label`` returns None
+    for every paragraph of it, so all of them keep Word's automatic
+    numbering, while ``is_numbered`` still reports them as numbered.
+    """
 
     def __init__(self, numbering: etree._Element | None,
                  styles: etree._Element | None):
@@ -65,6 +80,14 @@ class NumberingResolver:
                 self._styles[s.get(qn("w:styleId"))] = s
         # counter state: key -> {ilvl: current value}
         self._counters: dict[str, dict[int, int]] = {}
+        self._unresolved: set[str] = set()  # abstractNumIds
+        for aid, a in self._abstract.items():
+            if any(_val(lvl.find(qn("w:numFmt")), "decimal")
+                   not in SUPPORTED_FORMATS for lvl in a.findall(qn("w:lvl"))):
+                self._unresolved.add(aid)
+        for n in self._nums.values():
+            if n.find(f"{qn('w:lvlOverride')}/{qn('w:lvl')}") is not None:
+                self._unresolved.add(_val(n.find(qn("w:abstractNumId"))))
 
     # -- lookup -----------------------------------------------------------
 
@@ -167,6 +190,9 @@ class NumberingResolver:
         if res is None:
             return None
         num_id, ilvl = res
+        if _val(self._nums[num_id].find(qn("w:abstractNumId"))) \
+                in self._unresolved:
+            return None
         abstract = self._abstract_of(num_id)
         lvl = self._level(abstract, ilvl)
         if lvl is None or _val(lvl.find(qn("w:numFmt")), "decimal") == "bullet":
@@ -183,6 +209,8 @@ class NumberingResolver:
             if restart is None or (restart != "0" and ilvl <= int(restart) - 1):
                 del counters[deeper]
         text = _val(lvl.find(qn("w:lvlText")), "") or ""
+        legal = lvl.find(qn("w:isLgl")) is not None and \
+            _val(lvl.find(qn("w:isLgl")), "1") not in ("0", "false", "off")
 
         def render(m: re.Match) -> str:
             k = int(m.group(1)) - 1
@@ -190,6 +218,10 @@ class NumberingResolver:
             if klvl is None:
                 return ""
             value = counters.get(k, self._start(num_id, abstract, k))
-            return _format(value, _val(klvl.find(qn("w:numFmt")), "decimal"))
+            fmt = _val(klvl.find(qn("w:numFmt")), "decimal")
+            if legal and fmt not in ("decimalZero", "none"):
+                # Legal numbering: every level as Arabic numerals.
+                fmt = "decimal"
+            return _format(value, fmt)
 
         return _PLACEHOLDER.sub(render, text)
