@@ -200,14 +200,34 @@ def _block_elements(parent: etree._Element):
             yield from _block_elements(child)
 
 
+def _wrapped(parent: etree._Element, tag: str):
+    """Yield the ``tag`` children of ``parent``, also those inside content
+    controls (w:sdt/w:sdtContent) and custom XML."""
+    for child in parent:
+        if child.tag == tag:
+            yield child
+        elif child.tag in _BLOCK_WRAPPERS:
+            yield from _wrapped(child, tag)
+
+
+def table_rows(tbl: etree._Element) -> list[etree._Element]:
+    """The w:tr rows of a table, through content controls."""
+    return list(_wrapped(tbl, qn("w:tr")))
+
+
+def row_cells(tr: etree._Element) -> list[etree._Element]:
+    """The w:tc cells of a row, through content controls."""
+    return list(_wrapped(tr, qn("w:tc")))
+
+
 def _cell_paragraphs(parent: etree._Element):
     """Yield every w:p in a cell; nested tables are flattened in order."""
     for el in _block_elements(parent):
         if el.tag == qn("w:p"):
             yield el
         else:
-            for tr in el.findall(qn("w:tr")):
-                for tc in tr.findall(qn("w:tc")):
+            for tr in table_rows(el):
+                for tc in row_cells(tr):
                     yield from _cell_paragraphs(tc)
 
 
@@ -240,9 +260,9 @@ class _StoryReader:
         tuid = f"{self.key}:t{self.n_table}"
         self.n_table += 1
         rows = []
-        for ri, tr in enumerate(tbl.findall(qn("w:tr"))):
+        for ri, tr in enumerate(table_rows(tbl)):
             cells = []
-            for ci, tc in enumerate(tr.findall(qn("w:tc"))):
+            for ci, tc in enumerate(row_cells(tr)):
                 cells.append([
                     self._para(p, f"{tuid}r{ri}c{ci}p{pi}")
                     for pi, p in enumerate(_cell_paragraphs(tc))])

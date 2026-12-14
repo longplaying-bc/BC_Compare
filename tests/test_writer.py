@@ -992,3 +992,51 @@ def test_relocated_move_mark_becomes_plain(tmp_path):
     assert "ins" in marks[-2] and "moveTo" not in marks[-2]
     assert accepted_text(out) == accepted_text(m)
     assert rejected_text(out) == accepted_text(o)
+
+
+# --- Rows and cells inside content controls ------------------------------------
+
+def _sdt(inner: str) -> str:
+    return ("<w:sdt><w:sdtPr><w:alias w:val=\"Itens\"/></w:sdtPr>"
+            f"<w:sdtContent>{inner}</w:sdtContent></w:sdt>")
+
+
+def _sdt_cell_row(a: str, b: str) -> str:
+    return (f"<w:tr><w:tc><w:p>{_txt(a)}</w:p></w:tc>"
+            + _sdt(f"<w:tc><w:p>{_txt(b)}</w:p></w:tc>") + "</w:tr>")
+
+
+@pytest.mark.parametrize("wrap", [
+    lambda r: _sdt(r),
+    lambda r: f'<w:customXml w:element="linha">{r}</w:customXml>',
+    lambda r: _sdt(_sdt(r))])
+def test_rows_inside_content_controls_are_compared(tmp_path, wrap):
+    price_o = _row("Preço", "R$ 1.000,00")
+    price_m = _row("Preço", "R$ 9.000,00")
+    o, m, out = _redline(tmp_path, [A, _table(R1, wrap(price_o)), C],
+                         [A, _table(R1, wrap(price_m)), C])
+    cmp_ = compare(read_docx(o), read_docx(m))
+    assert len(cmp_.changes) == 1
+    assert accepted_text(out) == accepted_text(m)
+    assert rejected_text(out) == accepted_text(o)
+    assert "R$ 1.000,00" in rejected_text(out)
+
+
+def test_rows_inside_content_controls_insert_delete(tmp_path):
+    o, m, out = _redline(tmp_path, [A, _table(R1, _sdt(R2 + R3))],
+                         [A, _table(R1, _sdt(R3 + RX))])
+    assert accepted_text(out) == accepted_text(m)
+    assert rejected_text(out) == accepted_text(o)
+
+
+def test_cells_inside_content_controls_are_compared(tmp_path):
+    o, m, out = _redline(
+        tmp_path, [A, _table(R1, _sdt_cell_row("Preço", "R$ 1.000,00"))],
+        [A, _table(R1, _sdt_cell_row("Preço", "R$ 9.000,00"))])
+    assert accepted_text(out) == accepted_text(m)
+    assert rejected_text(out) == accepted_text(o)
+    assert "R$ 1.000,00" in rejected_text(out)
+    o, m, out = _redline(
+        tmp_path, [A, _table(R1, _sdt_cell_row("Preço", "R$ 1.000,00"))],
+        [A, _table(R1)])
+    assert rejected_text(out) == accepted_text(o)

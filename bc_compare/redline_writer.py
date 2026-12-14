@@ -22,7 +22,7 @@ from lxml import etree
 
 from .differ import anchor_uid
 from .docx_reader import (_ALT_CONTENT, _TOKEN_TAGS, _WRAPPERS, FLATTEN_DROP,
-                          accept_all)
+                          accept_all, row_cells, table_rows)
 from .model import (Comment, Comparison, Document, Para, ParaOp, RowOp,
                     Segment, TableOp)
 from .numbering import NumberingResolver
@@ -1088,7 +1088,7 @@ def _deleted_row(row: RowOp, writer: ParagraphWriter) -> etree._Element:
     """
     tr = copy.deepcopy(row.orig.element)
     flatten_revisions(tr)
-    for tc, ops in zip(tr.findall(qn("w:tc")), row.cells):
+    for tc, ops in zip(row_cells(tr), row.cells):
         for child in list(tc):
             if child.tag != qn("w:tcPr"):
                 tc.remove(child)
@@ -1110,8 +1110,9 @@ def write_table(op: TableOp, emap: dict[etree._Element, etree._Element],
     else:
         tbl = new = copy.deepcopy(op.orig.element)
         flatten_revisions(tbl)
-        for tr in tbl.findall(qn("w:tr")):
-            tbl.remove(tr)
+        for child in list(tbl):  # rows, also those in content controls
+            if child.tag not in (qn("w:tblPr"), qn("w:tblGrid")):
+                tbl.remove(child)
     rows = [emap[r.mod.element] if r.mod is not None else None
             for r in op.rows]
     cursor: etree._Element | None = None
@@ -1121,7 +1122,7 @@ def write_table(op: TableOp, emap: dict[etree._Element, etree._Element],
             tr = _deleted_row(row, writer)
             _place(tr, cursor, rows[k + 1:], tbl)
         else:
-            cells = [emap[tc] for tc in row.mod.element.findall(qn("w:tc"))]
+            cells = [emap[tc] for tc in row_cells(row.mod.element)]
             for tc, ops in zip(cells, row.cells):
                 write_story(ops, tc, emap, writer)
             if row.op == "insert":
